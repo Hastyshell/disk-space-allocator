@@ -1,0 +1,203 @@
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <disk_space/allocator.hpp>
+#include <iostream>
+#include <optional>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "allocator_test_access.hpp"
+
+namespace {
+
+using Access = disk_space::AllocatorTestAccess;
+using Range = std::pair<std::uint64_t, std::uint64_t>;  // [first, end) in blocks
+
+constexpr std::uint64_t blocks_per_l2_region = 131072;  // 512 MiB
+constexpr std::uint64_t max_request_blocks = 1024;      // 4 MiB
+
+void require(bool condition, const std::string& message) {
+  if (!condition) {
+    throw std::runtime_error(message);
+  }
+}
+
+std::string describe(std::optional<std::uint64_t> value) {
+  return value ? std::to_string(*value) : "none";
+}
+
+// Independent model: one bool per block, true means free.
+std::vector<std::uint64_t> pack_l0(const std::vector<bool>& free_blocks) {
+  std::vector<std::uint64_t> words((free_blocks.size() + 63) / 64, 0);
+  for (std::size_t block = 0; block < free_blocks.size(); ++block) {
+    if (free_blocks[block]) {
+      words[block / 64] |= std::uint64_t{1} << (block % 64);
+    }
+  }
+  return words;
+}
+
+// Brute force: answer[n] is the lowest start of n free blocks, for n in [1, 1024].
+std::vector<std::optional<std::uint64_t>> oracle(const std::vector<bool>& free_blocks) {
+  std::vector<std::optional<std::uint64_t>> answer(max_request_blocks + 1);
+  std::uint64_t block = 0;
+  while (block < free_blocks.size()) {
+    if (!free_blocks[block]) {
+      ++block;
+      continue;
+    }
+    const auto start = block;
+    while (block < free_blocks.size() && free_blocks[block]) {
+      ++block;
+    }
+    const auto length = std::min(block - start, max_request_blocks);
+    for (std::uint64_t n = 1; n <= length; ++n) {
+      if (!answer[n]) {
+        answer[n] = start;
+      }
+    }
+  }
+  return answer;
+}
+
+// Allocator is deliberately immovable, so the caller constructs it.
+void set_free_ranges(disk_space::Allocator& allocator, std::uint64_t blocks,
+                     const std::vector<Range>& free_ranges) {
+  std::vector<bool> free_blocks(blocks, false);
+  for (const auto& [first, end] : free_ranges) {
+    std::fill(free_blocks.begin() + static_cast<std::ptrdiff_t>(first),
+              free_blocks.begin() + static_cast<std::ptrdiff_t>(end), true);
+  }
+  Access::set_l0(allocator, pack_l0(free_blocks));
+}
+
+struct Query {
+  std::uint64_t needed_blocks;
+  std::optional<std::uint64_t> expected;
+};
+
+struct BoundaryCase {
+  const char* name;
+  std::uint64_t blocks;
+  std::vector<Range> free_ranges;
+  std::vector<Query> queries;
+};
+
+void check_boundary_case(const BoundaryCase& test_case) {
+  disk_space::Allocator allocator(test_case.blocks * disk_space::block_size_bytes);
+  set_free_ranges(allocator, test_case.blocks, test_case.free_ranges);
+  for (const auto& query : test_case.queries) {
+    const auto actual = Access::find_first_fit(allocator, query.needed_blocks);
+    require(actual == query.expected, "need " + std::to_string(query.needed_blocks) +
+                                          ": expected " + describe(query.expected) + ", got " +
+                                          describe(actual));
+  }
+}
+
+// Alternating used/free runs. Short runs stress bit handling; long runs make
+// whole L1 groups free or unavailable, so all three L1 states appear.
+std::vector<bool> random_pattern(std::mt19937_64& rng, std::uint64_t blocks) {
+  std::uniform_int_distribution<std::uint64_t> short_run(1, 70);
+  std::uniform_int_distribution<std::uint64_t> long_run(1, 1600);
+  std::bernoulli_distribution pick_long(0.3);
+  std::vector<bool> free_blocks(blocks, false);
+  bool free = std::bernoulli_distribution(0.5)(rng);
+  std::uint64_t block = 0;
+  while (block < blocks) {
+    const auto length = pick_long(rng) ? long_run(rng) : short_run(rng);
+    const auto end = std::min(block + length, blocks);
+    std::fill(free_blocks.begin() + static_cast<std::ptrdiff_t>(block),
+              free_blocks.begin() + static_cast<std::ptrdiff_t>(end), free);
+    block = end;
+    free = !free;
+  }
+  return free_blocks;
+}
+
+void check_random_patterns() {
+  constexpr std::uint64_t seed = 20261104;
+  constexpr int pattern_count = 200;
+  // Two full L2 regions plus a tail that ends inside an L0 word.
+  constexpr std::uint64_t blocks = 2 * blocks_per_l2_region + 700;
+  std::mt19937_64 rng(seed);
+  for (int pattern = 0; pattern < pattern_count; ++pattern) {
+    const auto free_blocks = random_pattern(rng, blocks);
+    disk_space::Allocator allocator(blocks * disk_space::block_size_bytes);
+    Access::set_l0(allocator, pack_l0(free_blocks));
+    const auto expected = oracle(free_blocks);
+    for (std::uint64_t n = 1; n <= max_request_blocks; ++n) {
+      const auto actual = Access::find_first_fit(allocator, n);
+      require(actual == expected[n], "seed " + std::to_string(seed) + " pattern " +
+                                         std::to_string(pattern) + " need " + std::to_string(n) +
+                                         ": expected " + describe(expected[n]) + ", got " +
+                                         describe(actual));
+    }
+  }
+}
+
+}  // namespace
+
+int main() {
+  constexpr auto region = blocks_per_l2_region;
+  const std::vector<BoundaryCase> cases{
+      {"request longer than capacity", 70, {{0, 70}}, {{70, 0}, {71, std::nullopt}}},
+      {"entirely used", 4096, {}, {{1, std::nullopt}}},
+      {"run crosses L0 word", 4096, {{60, 68}}, {{8, 60}, {9, std::nullopt}}},
+      {"run crosses L1 group", 4096, {{500, 530}}, {{30, 500}, {31, std::nullopt}}},
+      // Group 1 (blocks 512..1023) is entirely used; both neighbors touch its edges.
+      {"used L1 group breaks a run",
+       4096,
+       {{502, 512}, {1024, 1034}},
+       {{10, 502}, {11, std::nullopt}}},
+      {"run spans a free L1 group", 4096, {{100, 1124}}, {{1024, 100}, {1025, std::nullopt}}},
+      {"run crosses L2 region",
+       region + 4096,
+       {{region - 1000, region + 24}},
+       {{1024, region - 1000}, {1025, std::nullopt}}},
+      {"skips a fully used L2 region", region + 4096, {{region, region + 1}}, {{1, region}}},
+      {"used L2 region breaks a run",
+       2 * region + 4096,
+       {{region - 10, region}, {2 * region, 2 * region + 10}},
+       {{10, region - 10}, {11, std::nullopt}}},
+      {"lowest address wins", 4096, {{0, 5}, {1000, 2000}}, {{5, 0}, {6, 1000}, {1000, 1000}}},
+      {"run ends at capacity",
+       4096 + 70,
+       {{4096 + 60, 4096 + 70}},
+       {{10, 4096 + 60}, {11, std::nullopt}}},
+      {"used block splits a run",
+       4096,
+       {{0, 63}, {64, 128}},
+       {{63, 0}, {64, 64}, {65, std::nullopt}}},
+  };
+
+  for (const auto& test_case : cases) {
+    try {
+      check_boundary_case(test_case);
+      std::cout << "PASS: " << test_case.name << '\n';
+    } catch (const std::exception& error) {
+      std::cerr << "FAIL: " << test_case.name << ": " << error.what() << '\n';
+      return 1;
+    }
+  }
+
+  try {
+    const disk_space::Allocator full_size;  // fresh 1 TiB: no repacking needed
+    require(Access::find_first_fit(full_size, 1024) == 0, "fresh 1 TiB allocator has no fit at 0");
+    std::cout << "PASS: entirely free 1 TiB\n";
+  } catch (const std::exception& error) {
+    std::cerr << "FAIL: entirely free 1 TiB: " << error.what() << '\n';
+    return 1;
+  }
+
+  try {
+    check_random_patterns();
+    std::cout << "PASS: random patterns match brute force\n";
+  } catch (const std::exception& error) {
+    std::cerr << "FAIL: random patterns: " << error.what() << '\n';
+    return 1;
+  }
+}
