@@ -30,6 +30,14 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
 endif()
 add_custom_target(check-interface DEPENDS interface_check)
 
+# Workload runner core: random writes/deletes until full. Public API only.
+add_library(disk_space_workload STATIC tools/workload.cpp)
+target_include_directories(disk_space_workload PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/tools")
+target_link_libraries(disk_space_workload PUBLIC disk_space::allocator)
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+  target_compile_options(disk_space_workload PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+
 include(CTest)
 if(BUILD_TESTING)
   # White-box tests may include src/ for the test-only layout accessor.
@@ -47,4 +55,6 @@ if(BUILD_TESTING)
   add_allocator_test(allocator_search)
   add_allocator_test(allocator_allocate)
   add_allocator_test(allocator_release)
+  add_allocator_test(workload)
+  target_link_libraries(workload_test PRIVATE disk_space_workload)
 endif()
