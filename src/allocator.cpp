@@ -202,7 +202,8 @@ class FreeRun {
 //   bit 0: rest = 1110'0011, low bit 1, countr_one = 2 -> extend(0, 2), length 2
 //   bit 2: rest =   11'1000, low bit 0, countr_zero = 3 -> reset, skip to bit 5
 //   bit 5: rest =       111, low bit 1, countr_one = 3 -> extend(5, 3), length 3: found at 5
-bool scan_l0_word(std::uint64_t word, std::uint64_t first_block, FreeRun& run) {
+template <typename Sink>
+bool scan_l0_word(std::uint64_t word, std::uint64_t first_block, Sink& run) {
   int bit = 0;
   while (bit < 64) {
     // Slide the unread part down so the current block sits at bit 0.
@@ -226,8 +227,8 @@ bool scan_l0_word(std::uint64_t word, std::uint64_t first_block, FreeRun& run) {
 
 }  // namespace
 
-std::optional<std::uint64_t> Allocator::Impl::find_first_fit(std::uint64_t needed_blocks) const {
-  FreeRun run(needed_blocks);
+template <typename Sink>
+bool Allocator::Impl::walk_free_space(Sink& run) const {
   const std::size_t group_count = divide_round_up(block_count, blocks_per_l1_group);
   const std::size_t region_count = divide_round_up(block_count, blocks_per_l2_region);
 
@@ -246,7 +247,7 @@ std::optional<std::uint64_t> Allocator::Impl::find_first_fit(std::uint64_t neede
       const auto group_first_block = group * blocks_per_l1_group;
       if (state == L1State::free) {
         if (run.extend(group_first_block, blocks_per_l1_group)) {
-          return run.start();
+          return true;
         }
       } else if (state == L1State::partial) {
         // Partial says nothing about run lengths, so inspect its L0 words.
@@ -254,13 +255,21 @@ std::optional<std::uint64_t> Allocator::Impl::find_first_fit(std::uint64_t neede
         const auto end_word = std::min(first_word + l0_words_per_l1_group, l0.size());
         for (auto word = first_word; word < end_word; ++word) {
           if (scan_l0_word(l0[word], word * bits_per_word, run)) {
-            return run.start();
+            return true;
           }
         }
       } else {
         run.reset();  // unavailable: every block in the group is used.
       }
     }
+  }
+  return false;
+}
+
+std::optional<std::uint64_t> Allocator::Impl::find_first_fit(std::uint64_t needed_blocks) const {
+  FreeRun run(needed_blocks);
+  if (walk_free_space(run)) {
+    return run.start();
   }
   return std::nullopt;
 }

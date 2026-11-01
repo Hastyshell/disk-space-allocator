@@ -56,6 +56,14 @@ struct Allocator::Impl {
   // Marks the range free in L0, then refreshes its summaries. Range must be entirely used.
   void mark_free(std::uint64_t first_block, std::uint64_t count);
 
+  // Read-only walk over all blocks in address order, using L2/L1 to skip whole
+  // regions and groups. Tells the sink about every free stretch with
+  // sink.extend(first, count), which returns true to stop the walk, and about
+  // every used stretch with sink.reset(). Returns true iff the sink stopped it.
+  // Caller holds mutex after construction. Defined in allocator.cpp.
+  template <typename Sink>
+  bool walk_free_space(Sink& sink) const;
+
   // Lowest block index starting needed_blocks consecutive free blocks, or none.
   // Read-only: never changes allocation state. Caller holds mutex after construction.
   [[nodiscard]] std::optional<std::uint64_t> find_first_fit(std::uint64_t needed_blocks) const;
