@@ -44,6 +44,14 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
   target_compile_options(workload_runner PRIVATE -Wall -Wextra -Wpedantic -Werror)
 endif()
 
+# Policy experiments: an extent-map simulator compared against the real allocator.
+add_executable(policy_compare experiments/policy_compare.cpp)
+target_include_directories(policy_compare PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/experiments")
+target_link_libraries(policy_compare PRIVATE disk_space_workload)
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+  target_compile_options(policy_compare PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+
 include(CTest)
 if(BUILD_TESTING)
   # White-box tests may include src/ for the test-only layout accessor.
@@ -63,6 +71,9 @@ if(BUILD_TESTING)
   add_allocator_test(allocator_release)
   add_allocator_test(workload)
   target_link_libraries(workload_test PRIVATE disk_space_workload)
+  add_allocator_test(extent_sim)
+  target_link_libraries(extent_sim_test PRIVATE disk_space_workload)
+  target_include_directories(extent_sim_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/experiments")
 
   # Smoke tests for the command line: every scenario fills 1 GiB; bad input exits non-zero.
   add_test(NAME workload_runner_all_1gib
