@@ -83,6 +83,22 @@ void release_random(Allocator& allocator, std::vector<Record>& live, std::mt1993
 
 }  // namespace
 
+double churn_factor(double release_probability) {
+  return (1.0 - release_probability) / (1.0 - 2.0 * release_probability);
+}
+
+const std::vector<Scenario>& standard_scenarios() {
+  // Sizes in 4 KiB blocks. Weighted bands express mixes, e.g. bimodal.
+  static const std::vector<Scenario> scenarios{
+      {"fixed-1m", {{256, 256, 1.0}}, 0.49},                // fixed-size chunk store
+      {"small", {{1, 16, 1.0}}, 0.45},                      // small files, metadata
+      {"large", {{256, 1024, 1.0}}, 0.49},                  // video, backup chunks
+      {"uniform", {{1, 1024, 1.0}}, 0.49},                  // no particular pattern
+      {"bimodal", {{1, 4, 0.9}, {1024, 1024, 0.1}}, 0.49},  // mostly tiny, some 4 MiB
+  };
+  return scenarios;
+}
+
 double Result::utilization() const {
   return static_cast<double>(at_full.used_bytes) / static_cast<double>(at_full.capacity_bytes);
 }

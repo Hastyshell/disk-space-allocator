@@ -1,5 +1,6 @@
 #include "workload.hpp"
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <disk_space/allocator.hpp>
@@ -14,6 +15,7 @@ namespace {
 
 using disk_space::Allocator;
 using disk_space::block_size_bytes;
+using disk_space::workload::churn_factor;
 using disk_space::workload::Record;
 using disk_space::workload::run_until_full;
 using disk_space::workload::Scenario;
@@ -212,8 +214,38 @@ void release_probability_drives_churn() {
   require(result.utilization() == 1.0, "1-block requests must fill every block");
   const auto ratio =
       static_cast<double>(result.at_full.total_allocated_bytes) / static_cast<double>(capacity);
-  require(ratio > 2.8 && ratio < 3.2,
+  require(ratio > 0.93 * churn_factor(0.4) && ratio < 1.07 * churn_factor(0.4),
           "p = 0.4 lifetime total is " + std::to_string(ratio) + " capacities, expected about 3");
+}
+
+// Floating point: 0.6 / 0.2 is not exactly 3, so compare with a tolerance.
+bool near(double actual, double expected) { return std::abs(actual - expected) < 1e-9; }
+
+void churn_factor_matches_formula() {
+  require(near(churn_factor(0.0), 1.0), "no deletes: total equals used");
+  require(near(churn_factor(0.25), 1.5), "p = 0.25: expected 1.5");
+  require(near(churn_factor(0.4), 3.0), "p = 0.4: expected 3");
+  require(near(churn_factor(0.49), 25.5), "p = 0.49: expected 25.5");
+}
+
+// The named scenarios from the design run, stay in their size mix, and at least
+// one is predicted to allocate more than 10 capacities before it fills.
+void standard_scenarios_are_runnable() {
+  const auto& scenarios = disk_space::workload::standard_scenarios();
+  std::vector<std::string> names;
+  bool some_exceed_ten = false;
+  for (const auto& scenario : scenarios) {
+    names.push_back(scenario.name);
+    some_exceed_ten = some_exceed_ten || churn_factor(scenario.release_probability) > 10.0;
+    Allocator allocator(capacity);
+    std::vector<Record> live;
+    const auto result = run_until_full(allocator, scenario, 1, live);
+    require(in_some_band(scenario, result.failed_request_bytes / block_size_bytes),
+            scenario.name + ": failed request outside its size mix");
+  }
+  const std::vector<std::string> expected{"fixed-1m", "small", "large", "uniform", "bimodal"};
+  require(names == expected, "standard scenario names or order changed");
+  require(some_exceed_ten, "no scenario is predicted to exceed 10 capacities");
 }
 
 }  // namespace
@@ -227,6 +259,8 @@ int main() {
       {"same seed, same run", same_seed_same_run},
       {"size mix follows weights", size_mix_follows_weights},
       {"release probability drives churn", release_probability_drives_churn},
+      {"churn factor matches formula", churn_factor_matches_formula},
+      {"standard scenarios are runnable", standard_scenarios_are_runnable},
   };
   for (const auto& [name, run] : cases) {
     try {
