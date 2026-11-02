@@ -34,6 +34,8 @@ nix develop -c clang-format --dry-run src/* tools/* tests/*
 
 Check the build's exit status separately from the test run. Piping build output
 through `grep` has hidden a failed build before, so ctest ran a stale binary.
+Rebuild after switching branches before measuring: `build/release` keeps the
+binary of whatever was built last.
 
 ## Layout
 
