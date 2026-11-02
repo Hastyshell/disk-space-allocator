@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "allocator_test_access.hpp"
+#include "model.hpp"
 
 namespace {
 
@@ -180,20 +181,11 @@ void random_allocations_match_model() {
     Allocator allocator(blocks * block_size_bytes);
     Access::set_l0(allocator, std::move(l0));
 
-    // Allocate until the first failure; every answer must match the model's first fit.
+    // Allocate until the first failure; every answer must match the model's next fit.
+    std::uint64_t cursor = 0;
     for (int step = 0;; ++step) {
       const auto n = request_blocks(rng);
-      std::optional<std::uint64_t> expected;
-      for (std::uint64_t start = 0, length = 0, block = 0; block < blocks; ++block) {
-        length = free_blocks[block] ? length + 1 : 0;
-        if (length == 1) {
-          start = block;
-        }
-        if (length == n) {
-          expected = start;
-          break;
-        }
-      }
+      const auto expected = model::next_fit(free_blocks, n, cursor);
 
       const auto result = allocator.allocate(n * block_size_bytes);
       const auto at = where + " step " + std::to_string(step) + " need " + std::to_string(n);
@@ -202,7 +194,8 @@ void random_allocations_match_model() {
         break;
       }
       const auto extent = require_extent(result, at);
-      require(extent.offset_bytes == *expected * block_size_bytes, at + ": not the first fit");
+      require(extent.offset_bytes == *expected * block_size_bytes, at + ": not the next fit");
+      cursor = model::advance(*expected, n, blocks);
       require(extent.size_bytes == n * block_size_bytes, at + ": wrong size");
       std::fill_n(free_blocks.begin() + static_cast<std::ptrdiff_t>(*expected), n, false);
       require_summaries_match_l0(allocator, blocks, at);

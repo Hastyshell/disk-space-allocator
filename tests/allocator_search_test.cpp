@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "allocator_test_access.hpp"
+#include "model.hpp"
 
 namespace {
 
@@ -154,6 +155,71 @@ void check_random_patterns() {
   }
 }
 
+struct NextFitCase {
+  const char* name;
+  std::uint64_t blocks;
+  std::vector<Range> free_ranges;
+  std::uint64_t cursor;
+  std::uint64_t needed_blocks;
+  std::optional<std::uint64_t> expected;
+};
+
+void check_next_fit_cases() {
+  constexpr auto region = blocks_per_l2_region;
+  const std::vector<NextFitCase> cases{
+      {"fit ahead of the cursor wins", 4096, {{10, 20}, {200, 220}}, 100, 10, 200},
+      {"nothing ahead: wrap to the lowest fit", 4096, {{10, 20}}, 100, 10, 10},
+      {"run straddles cursor, room ahead", 4096, {{90, 110}}, 100, 10, 100},
+      // Only 10 blocks lie at/after the cursor; the wrap pass must see past it.
+      {"run straddles cursor, too short ahead", 4096, {{90, 110}}, 100, 20, 90},
+      // Group 1 is entirely free, but only blocks 700.. are ahead of the cursor.
+      {"cursor inside a free group", 4096, {{0, 4096}}, 700, 1024, 700},
+      {"ahead too short near the end", 4096, {{0, 4096}}, 3500, 1024, 0},
+      {"cursor on the last block", 4096, {{0, 4096}}, 4095, 1, 4095},
+      {"cursor on the last block, wrap", 4096, {{0, 4096}}, 4095, 2, 0},
+      {"no fit anywhere", 4096, {{0, 5}}, 3, 6, std::nullopt},
+      {"ahead crosses into the next L2 region",
+       2 * region,
+       {{10, 20}, {region - 4, region + 1020}},
+       50,
+       1024,
+       region - 4},
+  };
+  for (const auto& test_case : cases) {
+    disk_space::Allocator allocator(test_case.blocks * disk_space::block_size_bytes);
+    set_free_ranges(allocator, test_case.blocks, test_case.free_ranges);
+    const auto actual = Access::find_next_fit(allocator, test_case.needed_blocks, test_case.cursor);
+    require(actual == test_case.expected, std::string(test_case.name) + ": expected " +
+                                              describe(test_case.expected) + ", got " +
+                                              describe(actual));
+  }
+}
+
+void check_random_next_fit() {
+  constexpr std::uint64_t seed = 20261107;
+  constexpr int pattern_count = 200;
+  constexpr int queries_per_pattern = 40;
+  constexpr std::uint64_t blocks = 2 * blocks_per_l2_region + 700;
+  std::mt19937_64 rng(seed);
+  std::uniform_int_distribution<std::uint64_t> pick_cursor(0, blocks - 1);
+  std::uniform_int_distribution<std::uint64_t> pick_size(1, max_request_blocks);
+  for (int pattern = 0; pattern < pattern_count; ++pattern) {
+    const auto free_blocks = random_pattern(rng, blocks);
+    disk_space::Allocator allocator(blocks * disk_space::block_size_bytes);
+    Access::set_l0(allocator, pack_l0(free_blocks));
+    for (int query = 0; query < queries_per_pattern; ++query) {
+      const auto cursor = pick_cursor(rng);
+      const auto n = pick_size(rng);
+      const auto expected = model::next_fit(free_blocks, n, cursor);
+      const auto actual = Access::find_next_fit(allocator, n, cursor);
+      require(actual == expected,
+              "seed " + std::to_string(seed) + " pattern " + std::to_string(pattern) + " cursor " +
+                  std::to_string(cursor) + " need " + std::to_string(n) + ": expected " +
+                  describe(expected) + ", got " + describe(actual));
+    }
+  }
+}
+
 struct LargestCase {
   const char* name;
   std::uint64_t blocks;
@@ -244,6 +310,16 @@ int main() {
     std::cout << "PASS: entirely free 1 TiB\n";
   } catch (const std::exception& error) {
     std::cerr << "FAIL: entirely free 1 TiB: " << error.what() << '\n';
+    return 1;
+  }
+
+  try {
+    check_next_fit_cases();
+    std::cout << "PASS: next fit cases\n";
+    check_random_next_fit();
+    std::cout << "PASS: random next fit matches model\n";
+  } catch (const std::exception& error) {
+    std::cerr << "FAIL: next fit: " << error.what() << '\n';
     return 1;
   }
 

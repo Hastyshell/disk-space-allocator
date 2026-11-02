@@ -228,48 +228,74 @@ bool scan_l0_word(std::uint64_t word, std::uint64_t first_block, Sink& run) {
 }  // namespace
 
 template <typename Sink>
-bool Allocator::Impl::walk_free_space(Sink& run) const {
-  const std::size_t group_count = divide_round_up(block_count, blocks_per_l1_group);
-  const std::size_t region_count = divide_round_up(block_count, blocks_per_l2_region);
+bool Allocator::Impl::walk_free_space(Sink& run, std::uint64_t first_block,
+                                      std::uint64_t end_block) const {
+  if (first_block >= end_block) {
+    return false;
+  }
+  const std::size_t first_group = first_block / blocks_per_l1_group;
+  const std::size_t end_group = divide_round_up(end_block, blocks_per_l1_group);
+  const std::size_t first_region = first_block / blocks_per_l2_region;
+  const std::size_t end_region = divide_round_up(end_block, blocks_per_l2_region);
 
-  for (std::size_t region = 0; region < region_count; ++region) {
+  for (auto region = first_region; region < end_region; ++region) {
     // Read one bit: shift region's bit down to bit 0, then & 1 discards the others.
     if (((l2[region / bits_per_word] >> (region % bits_per_word)) & 1) == 0) {
       run.reset();  // Nothing free anywhere in this 512 MiB region.
       continue;
     }
-    const auto first_group = region * l1_groups_per_l2_region;
-    const auto end_group = std::min(first_group + l1_groups_per_l2_region, group_count);
-    for (auto group = first_group; group < end_group; ++group) {
+    const auto region_first_group = region * l1_groups_per_l2_region;
+    const auto from_group = std::max(region_first_group, first_group);
+    const auto to_group = std::min(region_first_group + l1_groups_per_l2_region, end_group);
+    for (auto group = from_group; group < to_group; ++group) {
       const auto [word_index, shift] = l1_position(group);
       // Read two bits: shift this group's entry down to bits 0..1, & 0b11 keeps just them.
       const auto state = static_cast<L1State>((l1[word_index] >> shift) & 0b11);
-      const auto group_first_block = group * blocks_per_l1_group;
-      if (state == L1State::free) {
+      const std::uint64_t group_first_block = group * blocks_per_l1_group;
+      // A group cut by the range edge cannot use the "all 512 free" shortcut.
+      const bool inside =
+          group_first_block >= first_block && group_first_block + blocks_per_l1_group <= end_block;
+      if (state == L1State::unavailable) {
+        run.reset();  // every block in the group is used
+      } else if (state == L1State::free && inside) {
         if (run.extend(group_first_block, blocks_per_l1_group)) {
           return true;
         }
-      } else if (state == L1State::partial) {
-        // Partial says nothing about run lengths, so inspect its L0 words.
-        const auto first_word = group * l0_words_per_l1_group;
-        const auto end_word = std::min(first_word + l0_words_per_l1_group, l0.size());
-        for (auto word = first_word; word < end_word; ++word) {
-          if (scan_l0_word(l0[word], word * bits_per_word, run)) {
+      } else {
+        // Partial (or cut by the range edge): inspect its L0 words.
+        const auto from_word =
+            std::max<std::uint64_t>(group * l0_words_per_l1_group, first_block / bits_per_word);
+        const auto to_word =
+            std::min<std::uint64_t>({(group + 1) * l0_words_per_l1_group, l0.size(),
+                                     divide_round_up(end_block, bits_per_word)});
+        for (auto word = from_word; word < to_word; ++word) {
+          // Blocks outside [first_block, end_block) are masked off, i.e. treated as used.
+          const auto word_first = word * bits_per_word;
+          const auto lo = std::max(first_block, word_first) - word_first;
+          const auto hi = std::min(end_block, word_first + bits_per_word) - word_first;
+          if (scan_l0_word(l0[word] & word_mask(lo, hi - lo), word_first, run)) {
             return true;
           }
         }
-      } else {
-        run.reset();  // unavailable: every block in the group is used.
       }
     }
   }
   return false;
 }
 
-std::optional<std::uint64_t> Allocator::Impl::find_first_fit(std::uint64_t needed_blocks) const {
-  FreeRun run(needed_blocks);
-  if (walk_free_space(run)) {
-    return run.start();
+std::optional<std::uint64_t> Allocator::Impl::find_next_fit(std::uint64_t needed_blocks,
+                                                            std::uint64_t cursor) const {
+  // Pass 1: fits that start at or after the cursor.
+  FreeRun ahead(needed_blocks);
+  if (walk_free_space(ahead, cursor, block_count)) {
+    return ahead.start();
+  }
+  // Pass 2 (wrap): fits that start before the cursor. Such a fit may end up to
+  // needed_blocks - 1 blocks past the cursor, so scan that far; nothing found
+  // here can start at or after the cursor.
+  FreeRun behind(needed_blocks);
+  if (walk_free_space(behind, 0, std::min(block_count, cursor + needed_blocks - 1))) {
+    return behind.start();
   }
   return std::nullopt;
 }
@@ -297,7 +323,7 @@ class LongestRun {
 std::uint64_t Allocator::largest_free_extent_bytes() const {
   std::lock_guard lock(impl_->mutex);
   LongestRun run;
-  impl_->walk_free_space(run);
+  impl_->walk_free_space(run, 0, impl_->block_count);
   return run.longest() * block_size_bytes;
 }
 
@@ -316,11 +342,14 @@ std::expected<Extent, AllocationError> Allocator::allocate(std::uint64_t size_by
   // One lock covers search and commit, so no other call can take the range in between.
   std::lock_guard lock(impl_->mutex);
   // Search is read-only: on failure, nothing has been changed.
-  const auto first_block = impl_->find_first_fit(needed_blocks);
+  const auto first_block = impl_->find_next_fit(needed_blocks, impl_->cursor);
   if (!first_block) {
     return std::unexpected(AllocationError::no_contiguous_space);
   }
   impl_->mark_used(*first_block, needed_blocks);
+  // Continue after this extent next time; release never moves the cursor.
+  const auto end_block = *first_block + needed_blocks;
+  impl_->cursor = end_block == impl_->block_count ? 0 : end_block;
   ++impl_->successful_allocations;
   impl_->total_allocated_bytes += size_bytes;
   return Extent{.offset_bytes = *first_block * block_size_bytes, .size_bytes = size_bytes};

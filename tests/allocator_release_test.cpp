@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "allocator_test_access.hpp"
+#include "model.hpp"
 
 namespace {
 
@@ -66,7 +67,8 @@ void require_summaries_match_l0(const Allocator& allocator, std::uint64_t blocks
 // ---- Public-contract cases -------------------------------------------------
 
 void release_makes_space_reusable() {
-  Allocator allocator(16 * mib);
+  // 5 blocks: a = [0, 1), b = [1, 3), c = [3, 4); block 4 stays free.
+  Allocator allocator(5 * block_size_bytes);
   const auto a = allocate_blocks(allocator, 1, "a");
   const auto b = allocate_blocks(allocator, 2, "b");
   const auto c = allocate_blocks(allocator, 1, "c");
@@ -79,11 +81,13 @@ void release_makes_space_reusable() {
   require(state.total_allocated_bytes == a.size_bytes + b.size_bytes + c.size_bytes,
           "release must not reduce the lifetime allocated total");
 
-  // First fit reuses the 2-block hole: 1 block fits there, then 2 blocks no longer do.
+  // Next fit continues after the last allocation, so d takes block 4, not the hole...
   const auto d = allocate_blocks(allocator, 1, "d");
-  require(d.offset_bytes == b.offset_bytes, "hole not reused");
+  require(d.offset_bytes == 4 * block_size_bytes, "next fit should continue after c");
+  // ...then the cursor wraps to 0 and the released hole is reused.
   const auto e = allocate_blocks(allocator, 2, "e");
-  require(e.offset_bytes == c.offset_bytes + c.size_bytes, "2 blocks should skip a 1-block hole");
+  require(e.offset_bytes == b.offset_bytes, "released hole not reused after wrapping");
+  require(allocator.snapshot().used_bytes == allocator.snapshot().capacity_bytes, "not full");
 }
 
 void release_everything_restores_initial_state() {
@@ -174,6 +178,7 @@ void random_mixed_operations_match_model() {
   std::vector<bool> free_blocks(blocks, true);
   std::vector<Extent> live;
   int failures = 0;
+  std::uint64_t cursor = 0;  // next-fit position, advanced only by allocations
 
   for (int step = 0; step < steps; ++step) {
     const auto at = "seed " + std::to_string(seed) + " step " + std::to_string(step);
@@ -191,24 +196,15 @@ void random_mixed_operations_match_model() {
       }
     } else {
       const auto n = request_blocks(rng);
-      std::optional<std::uint64_t> expected;
-      for (std::uint64_t start = 0, length = 0, block = 0; block < blocks; ++block) {
-        length = free_blocks[block] ? length + 1 : 0;
-        if (length == 1) {
-          start = block;
-        }
-        if (length == n) {
-          expected = start;
-          break;
-        }
-      }
+      const auto expected = model::next_fit(free_blocks, n, cursor);
       const auto result = allocator.allocate(n * block_size_bytes);
       require(result.has_value() == expected.has_value(), at + ": success differs from model");
       if (!result) {
         ++failures;
         continue;
       }
-      require(result->offset_bytes == *expected * block_size_bytes, at + ": not the first fit");
+      require(result->offset_bytes == *expected * block_size_bytes, at + ": not the next fit");
+      cursor = model::advance(*expected, n, blocks);
       for (auto block = *expected; block < *expected + n; ++block) {
         free_blocks[block] = false;
       }

@@ -22,9 +22,16 @@ struct AllocatorTestAccess {
     allocator.impl_->rebuild_summaries();
   }
 
+  // First fit is next fit with the cursor at block 0.
   static std::optional<std::uint64_t> find_first_fit(const Allocator& allocator,
                                                      std::uint64_t needed_blocks) {
-    return allocator.impl_->find_first_fit(needed_blocks);
+    return allocator.impl_->find_next_fit(needed_blocks, 0);
+  }
+
+  static std::optional<std::uint64_t> find_next_fit(const Allocator& allocator,
+                                                    std::uint64_t needed_blocks,
+                                                    std::uint64_t cursor) {
+    return allocator.impl_->find_next_fit(needed_blocks, cursor);
   }
 };
 

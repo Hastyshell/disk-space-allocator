@@ -56,23 +56,29 @@ struct Allocator::Impl {
   // Marks the range free in L0, then refreshes its summaries. Range must be entirely used.
   void mark_free(std::uint64_t first_block, std::uint64_t count);
 
-  // Read-only walk over all blocks in address order, using L2/L1 to skip whole
-  // regions and groups. Tells the sink about every free stretch with
-  // sink.extend(first, count), which returns true to stop the walk, and about
-  // every used stretch with sink.reset(). Returns true iff the sink stopped it.
+  // Read-only walk over blocks [first_block, end_block) in address order, using
+  // L2/L1 to skip whole regions and groups. Blocks outside the range count as used.
+  // Tells the sink about every free stretch with sink.extend(first, count), which
+  // returns true to stop the walk, and about every used stretch with sink.reset().
+  // Returns true iff the sink stopped it. Requires end_block <= block_count.
   // Caller holds mutex after construction. Defined in allocator.cpp.
   template <typename Sink>
-  bool walk_free_space(Sink& sink) const;
+  bool walk_free_space(Sink& sink, std::uint64_t first_block, std::uint64_t end_block) const;
 
-  // Lowest block index starting needed_blocks consecutive free blocks, or none.
-  // Read-only: never changes allocation state. Caller holds mutex after construction.
-  [[nodiscard]] std::optional<std::uint64_t> find_first_fit(std::uint64_t needed_blocks) const;
+  // Next fit: the lowest block index >= cursor that starts needed_blocks consecutive
+  // free blocks; if none, the lowest such index < cursor. cursor = 0 is first fit.
+  // Fails only if no fit exists anywhere. Read-only; caller holds mutex.
+  [[nodiscard]] std::optional<std::uint64_t> find_next_fit(std::uint64_t needed_blocks,
+                                                           std::uint64_t cursor) const;
 
   const std::uint64_t block_count;
   mutable std::mutex mutex;
   std::vector<std::uint64_t> l0;
   std::vector<std::uint64_t> l1;
   std::vector<std::uint64_t> l2;
+
+  // Next-fit position: where the previous allocation ended (0 after the last block).
+  std::uint64_t cursor = 0;
 
   std::uint64_t successful_allocations = 0;
   std::uint64_t successful_releases = 0;
