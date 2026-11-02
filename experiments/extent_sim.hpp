@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <disk_space/allocator.hpp>
@@ -16,6 +18,11 @@ enum class Policy {
   first_fit,  // lowest address that fits (what Allocator does)
   next_fit,   // first fit starting at the end of the previous allocation, wrapping once
   best_fit,   // smallest free extent that fits; lowest address among equal sizes
+  // Size classes keep only the top (1 + class_sub_bits) bits of a length, capped at
+  // 1024 blocks. sub_bits 0, 2, 3, 4 give 11, 36, 64, 112 classes
+  // (sub_bits 0: 1, 2, 4, ..., 1024; sub_bits 2: 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, ...).
+  good_fit,            // TLSF: lowest address in the smallest class whose members all fit
+  good_fit_own_class,  // first the lowest fitting extent in n's own class, then as good_fit
 };
 
 // Reference simulator for comparing placement policies, not a production allocator.
@@ -25,8 +32,10 @@ enum class Policy {
 // Offers the operations run_until_full needs, with Allocator's results.
 class ExtentSim {
  public:
-  ExtentSim(std::uint64_t capacity_bytes, Policy policy)
-      : blocks_(capacity_bytes / block_size_bytes), policy_(policy) {
+  ExtentSim(std::uint64_t capacity_bytes, Policy policy, unsigned class_sub_bits = 2)
+      : blocks_(capacity_bytes / block_size_bytes),
+        policy_(policy),
+        class_sub_bits_(class_sub_bits) {
     insert_free(0, blocks_);
   }
 
@@ -93,6 +102,33 @@ class ExtentSim {
         // (length, start) order: smallest length >= n, then lowest start.
         const auto it = by_size_.lower_bound({n, 0});
         return it == by_size_.end() ? std::nullopt : std::optional(it->second);
+      }
+      case Policy::good_fit:
+      case Policy::good_fit_own_class: {
+        // n's own class may hold members shorter than n, so it needs a length check.
+        const auto own_class_fit = [&]() -> std::optional<std::uint64_t> {
+          const auto own = by_class_.find(class_min(n));
+          if (own != by_class_.end()) {
+            for (const auto start : own->second) {  // ascending addresses
+              if (by_start_.at(start) >= n) {
+                return start;
+              }
+            }
+          }
+          return std::nullopt;
+        };
+        if (policy_ == Policy::good_fit_own_class) {
+          if (const auto fit = own_class_fit()) {
+            return fit;
+          }
+        }
+        // Every member of a class named >= n fits; take the smallest such class.
+        const auto guaranteed = by_class_.lower_bound(n);
+        if (guaranteed != by_class_.end()) {
+          return *guaranteed->second.begin();
+        }
+        // Only n's own class is left; "full" must still mean nothing fits anywhere.
+        return own_class_fit();
       }
       case Policy::next_fit: {
         // Lowest s >= cursor with room; else lowest s < cursor (as in the experiment branch).
@@ -162,22 +198,40 @@ class ExtentSim {
     insert_free(first, n);
   }
 
+  // A length's class is named by its smallest member: keep the top
+  // (1 + class_sub_bits_) bits, e.g. sub_bits 2 maps 13 = 0b1101 to 12 = 0b1100.
+  // Runs of 1024 blocks or more fit any request and share the top class.
+  [[nodiscard]] std::uint64_t class_min(std::uint64_t length) const {
+    length = std::min<std::uint64_t>(length, max_request_bytes / block_size_bytes);
+    const auto width = static_cast<unsigned>(std::bit_width(length));
+    const auto dropped = width > class_sub_bits_ + 1 ? width - class_sub_bits_ - 1 : 0;
+    return (length >> dropped) << dropped;
+  }
+
   void insert_free(std::uint64_t start, std::uint64_t length) {
     by_start_.emplace(start, length);
     by_size_.emplace(length, start);
+    by_class_[class_min(length)].insert(start);
   }
 
   std::map<std::uint64_t, std::uint64_t>::iterator erase_free(
       std::map<std::uint64_t, std::uint64_t>::iterator it) {
     by_size_.erase({it->second, it->first});
+    const auto c = by_class_.find(class_min(it->second));
+    c->second.erase(it->first);
+    if (c->second.empty()) {
+      by_class_.erase(c);  // keep only non-empty classes, so begin() is a hit
+    }
     return by_start_.erase(it);
   }
 
   std::uint64_t blocks_;
   Policy policy_;
+  unsigned class_sub_bits_;
   std::uint64_t cursor_ = 0;
   std::map<std::uint64_t, std::uint64_t> by_start_;            // start -> length (blocks)
   std::set<std::pair<std::uint64_t, std::uint64_t>> by_size_;  // (length, start)
+  std::map<std::uint64_t, std::set<std::uint64_t>> by_class_;  // class_min -> starts
   std::uint64_t allocations_ = 0;
   std::uint64_t releases_ = 0;
   std::uint64_t allocated_bytes_ = 0;
