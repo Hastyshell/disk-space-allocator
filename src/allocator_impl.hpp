@@ -123,6 +123,13 @@ struct Allocator::Impl {
   // Consecutive free blocks starting at first_block, counting at most cap.
   [[nodiscard]] std::uint64_t free_run_length(std::uint64_t first_block, std::uint64_t cap) const;
 
+  // Good fit over the size-class index. First, the lowest-address run in n's own
+  // class that is at least n long (that class can also hold shorter runs); else the
+  // lowest-address run in the smallest non-empty larger class, all of whose runs
+  // fit. Fails only if no free run of n blocks exists anywhere.
+  // Read-only; caller holds mutex.
+  [[nodiscard]] std::optional<std::uint64_t> find_good_fit(std::uint64_t needed_blocks) const;
+
   // Lowest block index starting needed_blocks consecutive free blocks, or none.
   // Read-only: never changes allocation state. Caller holds mutex after construction.
   [[nodiscard]] std::optional<std::uint64_t> find_first_fit(std::uint64_t needed_blocks) const;

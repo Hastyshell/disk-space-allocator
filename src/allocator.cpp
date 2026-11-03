@@ -427,6 +427,43 @@ std::uint64_t Allocator::largest_free_extent_bytes() const {
   return run.longest() * block_size_bytes;
 }
 
+std::optional<std::uint64_t> Allocator::Impl::find_good_fit(std::uint64_t needed_blocks) const {
+  // Lowest-address run start in `group` whose class is `size_class` and whose
+  // length (capped at 1024) is at least `min_length`.
+  const auto first_in_group = [&](std::size_t group, std::size_t size_class,
+                                  std::uint64_t min_length) {
+    std::optional<std::uint64_t> found;
+    for_each_run_start(group, [&](std::uint64_t start) {
+      const auto length = free_run_length(start, class_cap_blocks);
+      if (Impl::size_class(length) == size_class && length >= min_length) {
+        found = start;
+        return true;
+      }
+      return false;
+    });
+    return found;
+  };
+
+  // 1. n's own class: members may be shorter than n, so check lengths, in address order.
+  const auto own = size_class(needed_blocks);
+  if (class_group_count[own] != 0) {
+    for (auto group = next_group_with_class(own, 0); group;
+         group = next_group_with_class(own, *group + 1)) {
+      if (const auto start = first_in_group(*group, own, needed_blocks)) {
+        return start;
+      }
+    }
+  }
+  // 2. Every class above n's own starts above n, so any member fits: take the
+  //    smallest non-empty class and its lowest-address run.
+  for (auto c = own + 1; c < size_class_count; ++c) {
+    if (class_group_count[c] != 0) {
+      return first_in_group(*next_group_with_class(c, 0), c, 0);
+    }
+  }
+  return std::nullopt;
+}
+
 Allocator::Allocator(std::uint64_t capacity_bytes)
     : impl_(std::make_unique<Impl>(capacity_bytes)) {}
 

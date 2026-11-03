@@ -11,6 +11,7 @@
 #include <optional>
 #include <set>
 #include <utility>
+#include <vector>
 
 namespace disk_space::experiments {
 
@@ -38,6 +39,25 @@ class ExtentSim {
         class_sub_bits_(class_sub_bits) {
     insert_free(0, blocks_);
   }
+
+  // Starts from an arbitrary layout (true = free), e.g. to compare one search.
+  ExtentSim(const std::vector<bool>& free_blocks, Policy policy, unsigned class_sub_bits = 2)
+      : blocks_(free_blocks.size()), policy_(policy), class_sub_bits_(class_sub_bits) {
+    for (std::uint64_t block = 0; block < blocks_;) {
+      if (!free_blocks[block]) {
+        ++block;
+        continue;
+      }
+      const auto start = block;
+      while (block < blocks_ && free_blocks[block]) {
+        ++block;
+      }
+      insert_free(start, block - start);
+    }
+  }
+
+  // The start the policy would pick for n blocks, without allocating.
+  [[nodiscard]] std::optional<std::uint64_t> choose(std::uint64_t n) const { return pick(n); }
 
   std::expected<Extent, AllocationError> allocate(std::uint64_t size_bytes) {
     if (size_bytes == 0 || size_bytes % block_size_bytes != 0 || size_bytes > max_request_bytes) {
