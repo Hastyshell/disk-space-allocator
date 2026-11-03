@@ -43,7 +43,7 @@ binary of whatever was built last.
 | --- | --- |
 | `include/disk_space/allocator.hpp` | Public API: `Allocator`, `Extent`, errors, `Snapshot`. PImpl. |
 | `src/allocator_impl.hpp` | Private `Allocator::Impl`: layout constants, L0/L1/L2 arrays, counters, mutex. |
-| `src/allocator.cpp` | Initialization, summary refresh, free-space walk (first fit, largest run), range helpers, public operations. |
+| `src/allocator.cpp` | Initialization, summary and class-index refresh, good-fit search, free-space walk (largest run), range helpers, public operations. |
 | `tools/workload.{hpp,cpp}` | Workload core: scenarios, live records, `run_until_full`. Public allocator API only. |
 | `experiments/` | Policy simulator (`ExtentSim`: first/next/best fit over an extent map) and `policy_compare`. Not part of the library. |
 | `tests/allocator_test_access.hpp` | Test-only friend accessor (read layout, replace L0). Never used by the library. |
@@ -60,7 +60,13 @@ binary of whatever was built last.
   any free block below.
 - **Run**: maximal stretch of consecutive free blocks. It may cross word, group,
   and region boundaries.
-- **First fit**: the lowest block index that starts a run of the requested length.
+- **Size class**: a run length keeps its top 5 bits, capped at 1024 blocks: 1..31
+  exact, 16 classes per power of two up to 1023, and 1024+ (112 classes).
+- **Good fit** (the allocation policy): the lowest-address run in the request's own
+  class that is long enough; else the lowest-address run of the smallest non-empty
+  larger class. Measured within ~0.4 utilization points of best fit.
+- **Class index**: per class, a bitmap over groups where a run of that class starts,
+  plus a summary bitmap and a count.
 - **Full**: an allocation of valid size returned `no_contiguous_space`.
 - **Utilization**: used bytes divided by capacity at that moment.
 
@@ -68,9 +74,12 @@ binary of whatever was built last.
 
 - L0 bit 1 means free. Bits beyond capacity stay 0 forever.
 - Every L0 change refreshes the touched L1 entries, then the touched L2 bits
-  (bottom-up), under the same lock. Use `refresh_summaries(first, count)`; at most
-  3 groups and 2 regions per extent.
-- Search (`find_first_fit`) is read-only. Allocation and release check the whole
+  (bottom-up), then the class index, under the same lock. Use
+  `refresh_summaries(first, count)`: at most 3 groups and 2 regions for L1/L2, and
+  the groups holding run starts in `[first - 1023, first + count]` for classes.
+- `experiments/extent_sim.hpp` (`good_fit_own_class`, sub_bits 4) is the policy
+  model: allocator placements must equal it exactly. Change both together.
+- Search (`find_good_fit`) is read-only. Allocation and release check the whole
   request before changing anything, so a failure leaves all state unchanged.
 - Validate input before taking the lock; inside, trust it.
 - Range work goes through `for_each_l0_segment` and `word_mask`. Do not add another
@@ -104,5 +113,6 @@ binary of whatever was built last.
 
 - ASan hangs during runtime initialization on this toolchain; ASan results do not
   count until that is fixed. TSan is not set up yet.
-- First fit always scans from block 0, so search may slow down near full. Measure
-  before adding a next-fit cursor.
+- Rejected alternatives, with data in git history: next fit (`experiment/next-fit`,
+  -5 to -20 utilization points), first fit (-3 to -5 points vs best fit and
+  super-linear search time), pure TLSF class search (75-79% utilization).

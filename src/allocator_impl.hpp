@@ -130,10 +130,6 @@ struct Allocator::Impl {
   // Read-only; caller holds mutex.
   [[nodiscard]] std::optional<std::uint64_t> find_good_fit(std::uint64_t needed_blocks) const;
 
-  // Lowest block index starting needed_blocks consecutive free blocks, or none.
-  // Read-only: never changes allocation state. Caller holds mutex after construction.
-  [[nodiscard]] std::optional<std::uint64_t> find_first_fit(std::uint64_t needed_blocks) const;
-
   const std::uint64_t block_count;
   mutable std::mutex mutex;
   std::vector<std::uint64_t> l0;

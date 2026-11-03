@@ -58,7 +58,8 @@ if(BUILD_TESTING)
   function(add_allocator_test name)
     add_executable(${name}_test tests/${name}_test.cpp)
     target_link_libraries(${name}_test PRIVATE disk_space::allocator)
-    target_include_directories(${name}_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_include_directories(${name}_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src"
+                                                    "${CMAKE_CURRENT_SOURCE_DIR}/experiments")
     if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
       target_compile_options(${name}_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
     endif()
@@ -72,12 +73,10 @@ if(BUILD_TESTING)
   add_allocator_test(allocator_size_class)
   add_allocator_test(allocator_class_index)
   add_allocator_test(allocator_good_fit)
-  target_include_directories(allocator_good_fit_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/experiments")
   add_allocator_test(workload)
   target_link_libraries(workload_test PRIVATE disk_space_workload)
   add_allocator_test(extent_sim)
   target_link_libraries(extent_sim_test PRIVATE disk_space_workload)
-  target_include_directories(extent_sim_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/experiments")
 
   # Smoke tests for the command line: every scenario fills 1 GiB; bad input exits non-zero.
   add_test(NAME workload_runner_all_1gib

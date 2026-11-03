@@ -29,14 +29,15 @@ void require(bool condition, const std::string& message) {
   }
 }
 
-// The simulator is trusted only if its first fit reproduces the real allocator
-// exactly: same state at full, same failing request, same address for every record.
-void first_fit_matches_allocator() {
+// The simulator's good fit (112 classes) and the real allocator must agree
+// exactly: same state at full, same failing request, same address for every
+// record. This checks both: two independent implementations of one policy.
+void good_fit_matches_allocator() {
   for (const auto& scenario : disk_space::workload::standard_scenarios()) {
     for (std::uint64_t seed = 1; seed <= 3; ++seed) {
       const auto at = scenario.name + " seed " + std::to_string(seed);
       Allocator real(capacity);
-      ExtentSim sim(capacity, Policy::first_fit);
+      ExtentSim sim(capacity, Policy::good_fit_own_class, 4);
       std::vector<Record> real_live;
       std::vector<Record> sim_live;
       const auto a = run_until_full(real, scenario, seed, real_live);
@@ -146,7 +147,7 @@ void release_merges_and_rejects_overlap() {
 
 int main() {
   const std::vector<std::pair<const char*, std::function<void()>>> cases{
-      {"first fit matches allocator", first_fit_matches_allocator},
+      {"good fit matches allocator", good_fit_matches_allocator},
       {"policies choose differently", policies_choose_differently},
       {"release merges and rejects overlap", release_merges_and_rejects_overlap},
       {"good fit uses size classes", good_fit_uses_size_classes},
