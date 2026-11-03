@@ -39,7 +39,12 @@ Allocator::Impl::Impl(std::uint64_t capacity_bytes)
     : block_count(checked_block_count(capacity_bytes)),
       l0(divide_round_up(block_count, bits_per_word), 0),
       l1(divide_round_up(block_count, blocks_per_l1_group * l1_entries_per_word), 0),
-      l2(divide_round_up(block_count, blocks_per_l2_region * bits_per_word), 0) {
+      l2(divide_round_up(block_count, blocks_per_l2_region * bits_per_word), 0),
+      group_count(divide_round_up(block_count, blocks_per_l1_group)),
+      class_words(divide_round_up(group_count, bits_per_word)),
+      summary_words(divide_round_up(class_words, bits_per_word)),
+      class_groups(size_class_count * class_words, 0),
+      class_summary(size_class_count * summary_words, 0) {
   const auto full_words = block_count / bits_per_word;
   std::fill_n(l0.begin(), full_words, all_free_word);
 
@@ -54,7 +59,9 @@ Allocator::Impl::Impl(std::uint64_t capacity_bytes)
   rebuild_summaries();
 
   metadata_bytes = sizeof(Allocator) + sizeof(Impl) +
-                   (l0.capacity() + l1.capacity() + l2.capacity()) * sizeof(std::uint64_t);
+                   (l0.capacity() + l1.capacity() + l2.capacity() + class_groups.capacity() +
+                    class_summary.capacity()) *
+                       sizeof(std::uint64_t);
 }
 
 void Allocator::Impl::refresh_l1(std::size_t group_index) {
@@ -117,6 +124,7 @@ void Allocator::Impl::refresh_summaries(std::uint64_t first_block, std::uint64_t
        region <= last_block / blocks_per_l2_region; ++region) {
     refresh_l2(region);
   }
+  refresh_classes(first_block, count);
 }
 
 void Allocator::Impl::rebuild_summaries() { refresh_summaries(0, block_count); }
@@ -186,14 +194,8 @@ std::uint64_t Allocator::Impl::free_run_length(std::uint64_t first_block, std::u
   return std::min(length, cap);
 }
 
-Allocator::Impl::ClassSet Allocator::Impl::group_classes(std::size_t group) const {
-  // Compile-time checks of the class rule at its boundaries.
-  static_assert(size_class(1) == 0 && size_class(31) == 30);
-  static_assert(size_class(32) == 31 && size_class(1023) == 110);
-  static_assert(size_class(1024) == 111 && size_class(5000) == 111);
-  static_assert(class_min(111) == 1024 && class_min(46) == 62);
-
-  ClassSet classes;
+template <typename Visit>
+void Allocator::Impl::for_each_run_start(std::size_t group, Visit visit) const {
   const auto first_word = group * l0_words_per_l1_group;
   const auto end_word = std::min(first_word + l0_words_per_l1_group, l0.size());
   for (auto word = first_word; word < end_word; ++word) {
@@ -204,11 +206,94 @@ Allocator::Impl::ClassSet Allocator::Impl::group_classes(std::size_t group) cons
     const auto before = (free << 1) | (word == 0 ? 0 : l0[word - 1] >> 63);
     // starts &= starts - 1 clears the lowest set bit, visiting each start once.
     for (auto starts = free & ~before; starts != 0; starts &= starts - 1) {
-      const std::uint64_t block = word * bits_per_word + std::countr_zero(starts);
-      classes.set(size_class(free_run_length(block, class_cap_blocks)));
+      if (visit(word * bits_per_word + static_cast<std::uint64_t>(std::countr_zero(starts)))) {
+        return;
+      }
     }
   }
+}
+
+Allocator::Impl::ClassSet Allocator::Impl::group_classes(std::size_t group) const {
+  // Compile-time checks of the class rule at its boundaries.
+  static_assert(size_class(1) == 0 && size_class(31) == 30);
+  static_assert(size_class(32) == 31 && size_class(1023) == 110);
+  static_assert(size_class(1024) == 111 && size_class(5000) == 111);
+  static_assert(class_min(111) == 1024 && class_min(46) == 62);
+
+  ClassSet classes;
+  for_each_run_start(group, [&](std::uint64_t start) {
+    classes.set(size_class(free_run_length(start, class_cap_blocks)));
+    return false;
+  });
   return classes;
+}
+
+void Allocator::Impl::refresh_classes(std::uint64_t first_block, std::uint64_t count) {
+  const auto from = first_block >= class_cap_blocks - 1 ? first_block - (class_cap_blocks - 1) : 0;
+  const auto last = std::min(first_block + count, block_count - 1);
+  for (auto group = from / blocks_per_l1_group; group <= last / blocks_per_l1_group; ++group) {
+    refresh_group_classes(group);
+  }
+}
+
+void Allocator::Impl::refresh_group_classes(std::size_t group) {
+  const auto classes = group_classes(group);
+  for (std::size_t c = 0; c < size_class_count; ++c) {
+    set_group_class(c, group, classes.test(c));
+  }
+}
+
+void Allocator::Impl::set_group_class(std::size_t size_class, std::size_t group, bool present) {
+  auto& word = class_groups[size_class * class_words + group / bits_per_word];
+  const auto bit = std::uint64_t{1} << (group % bits_per_word);
+  if (((word & bit) != 0) == present) {
+    return;  // unchanged: the common case for most classes
+  }
+  if (present) {
+    word |= bit;
+    ++class_group_count[size_class];
+  } else {
+    word &= ~bit;
+    --class_group_count[size_class];
+  }
+  // Keep the summary bit equal to "this class word is nonzero".
+  const auto word_index = group / bits_per_word;
+  auto& summary = class_summary[size_class * summary_words + word_index / bits_per_word];
+  const auto summary_bit = std::uint64_t{1} << (word_index % bits_per_word);
+  summary = word != 0 ? summary | summary_bit : summary & ~summary_bit;
+}
+
+std::optional<std::size_t> Allocator::Impl::next_group_with_class(std::size_t size_class,
+                                                                  std::size_t from_group) const {
+  if (from_group >= group_count) {
+    return std::nullopt;
+  }
+  const auto* words = &class_groups[size_class * class_words];
+  const auto* summary = &class_summary[size_class * summary_words];
+  // Same word as from_group: mask off the groups below it.
+  auto word_index = from_group / bits_per_word;
+  const auto here = words[word_index] & (~std::uint64_t{0} << (from_group % bits_per_word));
+  if (here != 0) {
+    return word_index * bits_per_word + static_cast<std::size_t>(std::countr_zero(here));
+  }
+  // Later words: the summary says which are nonzero.
+  ++word_index;
+  if (word_index >= class_words) {
+    return std::nullopt;
+  }
+  auto summary_index = word_index / bits_per_word;
+  auto pending = summary[summary_index] & (~std::uint64_t{0} << (word_index % bits_per_word));
+  for (;;) {
+    if (pending != 0) {
+      const auto hit =
+          summary_index * bits_per_word + static_cast<std::size_t>(std::countr_zero(pending));
+      return hit * bits_per_word + static_cast<std::size_t>(std::countr_zero(words[hit]));
+    }
+    if (++summary_index >= summary_words) {
+      return std::nullopt;
+    }
+    pending = summary[summary_index];
+  }
 }
 
 namespace {
