@@ -1,188 +1,241 @@
 # Disk-space allocator
 
-C++23 learning project for the JuiceData contiguous disk-space allocation
-exercise. This checkpoint implements allocator construction, hierarchical
-bitmap initialization, destruction, consistent accounting snapshots,
-first-fit allocation, release, the exact largest-free-extent diagnostic, and
-the workload core (`tools/workload.hpp`: random writes and deletes until the
-first failed allocation). The runner command line, named scenarios, and
-concurrent tests are not implemented yet.
+A C++23 library that allocates contiguous extents from the address range
+`[0, 1 TiB)` in 4 KiB blocks (requests of 4 KiB to 4 MiB), with a workload runner
+that measures utilization, cumulative allocated bytes, and memory when the disk
+first fills. It manages addresses only: no disk I/O and no persistence. Calls are
+thread-safe (one mutex). No third-party libraries.
 
-## Development environment
+**Result (1 TiB, seed 1, release build):** utilization at the first failed write is
+97.5-100 % across five scenarios, four of them allocate more than 25 TiB in total
+before filling, the allocator's bookkeeping is a fixed 39.2 MiB, and all five
+runs take about 5.5 minutes on one core. Details in [Results](#results).
 
-The flake provides LLVM Clang with libc++, CMake, Ninja, clang-format, clangd,
-and nixfmt. `flake.lock` pins the package collection. No third-party runtime
-library is part of the allocator interface.
+## Quick start
 
 ```sh
-cd ~/Projects/disk-space-allocator
-nix develop
-cmake --preset debug
-cmake --build --preset debug
+nix develop                      # LLVM Clang + libc++, CMake, Ninja, clang-format
+cmake --preset debug && cmake --build --preset debug
 ctest --test-dir build/debug --output-on-failure
+
+cmake --preset release && cmake --build --preset release
+./build/release/workload_runner --scenario all            # 1 TiB, about 5.5 minutes
+./build/release/workload_runner --scenario small --capacity-gib 16 --seed 7
+./build/release/policy_compare --capacity-gib 4 --seeds 5 # policy experiment
 ```
 
-From outside the shell:
+`workload_runner` flags: `--scenario fixed-1m|small|large|uniform|bimodal|all`,
+`--seed N` (default 1), `--capacity-gib G` (1..1024, default 1024). Peak RSS is a
+per-process high-water mark, so run one scenario per process to measure it.
 
-```sh
-nix develop -c cmake --preset debug
-nix develop -c cmake --build --preset debug
-nix develop -c ctest --test-dir build/debug --output-on-failure
-```
+## Interface
 
-The build compiles the library and its initialization test. The test covers
-valid and invalid capacities, exact initial L0/L1/L2 words, unavailable padding,
-and initial accounting. The `check-interface` target also remains available to
-compile the public header, including `std::expected`. The `release` presets
-select an optimized build for later benchmarks.
-
-## Public interface
-
-Read `include/disk_space/allocator.hpp`. Every public offset and size is in
-bytes. Internally, the implementation may use 32-bit block indices: the default
-capacity contains 2^28 blocks. Convert to a 64-bit value before multiplying a
-block index by 4096.
+`include/disk_space/allocator.hpp`; all offsets and sizes are bytes.
 
 | Operation | Contract |
 | --- | --- |
-| Construct | Start with an entirely free capacity, default 1 TiB; capacity must be a positive 4 KiB multiple and at most 1 TiB. Invalid capacity throws `std::invalid_argument`; inability to create metadata throws `std::bad_alloc`. |
-| `allocate(size_bytes)` | Accept 4 KiB multiples from 4 KiB through 4 MiB. Return exactly one contiguous range of exactly that size, or a typed error. Offset zero is a successful allocation. |
-| `release(extent)` | Return one complete, still-live allocation from this same allocator. Cross-thread release is allowed after ownership is transferred safely. |
-| `snapshot()` | Return a consistent snapshot of capacity, current use, successful operation counts, lifetime byte totals, and metadata accounting. No full bitmap scan. |
-| `largest_free_extent_bytes()` | Return the exact largest contiguous free range at its observation point; return zero when entirely occupied. This diagnostic may scan the whole address pool. |
+| `Allocator(capacity)` | Entirely free; capacity a positive 4 KiB multiple, at most 1 TiB (default). Invalid capacity throws `std::invalid_argument`. |
+| `allocate(size)` | 4 KiB multiples from 4 KiB to 4 MiB. Returns one contiguous `Extent{offset, size}` of exactly that size, or `invalid_size` / `no_contiguous_space`. Failure changes nothing. |
+| `release(extent)` | Returns a complete live extent from this allocator, once. Rejects bad geometry and any range containing a free block (`invalid_extent`) without changing state. Cannot detect forged subranges or stale extents after reuse. |
+| `snapshot()` | One consistent view: capacity, used, live count, successful operation counts, lifetime totals, metadata bytes. No scan. |
+| `largest_free_extent_bytes()` | Exact longest free run (uncapped); scans the whole range. A diagnostic. |
 
-`std::expected` represents expected request errors. These declarations do not
-promise `noexcept`: normal mutex acquisition and runtime failures are not
-silently turned into disk-full errors. Copying and moving an allocator are
-disabled so that outstanding extents have one stable owning instance.
-The private implementation keeps bitmap layout, indexing, and synchronization
-out of the public contract.
+Copy and move are disabled so extents have one owning instance. `used_bytes =
+total_allocated_bytes - total_released_bytes`; lifetime totals count successful
+requests only.
 
-At this checkpoint, every declared operation has a definition.
+## Design
 
-## Initialization layout
+### Data structures (all fixed-size, allocated at construction)
 
-`src/allocator_impl.hpp` contains the private members and grouping constants;
-`src/allocator.cpp` contains initialization and snapshot definitions. A
-read-only test accessor lets initialization tests inspect the private words
-without adding bitmap inspection to the runtime API.
+| Structure | Granularity | 1 TiB size | Purpose |
+| --- | --- | --- | --- |
+| L0 bitmap | 1 bit per 4 KiB block, 1 = free | 32 MiB | Source of truth |
+| L1 | 2 bits per 512-block group: `00` used, `01` partial, `11` free | 128 KiB | Skips in the largest-free walk |
+| L2 | 1 bit per 512 MiB region: any free block | 256 B | Same |
+| Class index | per size class, 1 bit per group: "a free run of this class starts here", plus a summary bitmap and a count | 7 MiB + 112 KiB | Good-fit search |
 
-- L0 uses one bit per 4 KiB block. One means free; zero means allocated or
-  outside the real capacity.
-- L1 uses two bits for each 512-block / 2 MiB group: `00` unavailable, `01`
-  partially free, `11` entirely free. Each group covers eight L0 words.
-- L2 uses one bit for each 256-group / 512 MiB region. One means at least one
-  underlying group has free space. Each region covers eight L1 words.
-- All arrays start at zero. Initialize only real L0 blocks to one, then rebuild
-  L1 and L2 from their children. Unused packed entries stay zero.
-- A 70-block capacity has one full L0 word and a second word equal to `0x3f`.
-  Its first L1 state is partial, because the rest of that 512-position group is
-  unavailable. Its first L2 bit is one. Padding does not count as used capacity.
-- Constructor state is unpublished, so initialization needs no lock. All later
-  access to shared state uses the single mutable mutex. The arrays are fixed
-  after initialization, so current and peak metadata estimates are equal.
+**Size classes.** A free run's class keeps the top 5 bits of its length, capped at
+1024 blocks: lengths 1..31 have one class each, each power of two from 32 to 1023
+splits into 16 classes, and 1024+ is one class: 112 in total. A run belongs to the
+group of its first block.
 
-The boundary tests include 1 TiB plus capacities immediately around L0-word,
-L1-group, L1-word, L2-region, and L2-word boundaries. Lifetime totals and
-successful-operation counts start at zero; used bytes and live allocation
-counts are derived from them rather than stored redundantly.
+**Allocation policy: good fit.** For a request of n blocks:
 
-## Allocation and release invariants
+1. In n's own class, take the lowest-address run that is at least n long (the
+   class can also hold slightly shorter runs).
+2. Otherwise take the lowest-address run of the smallest non-empty larger class;
+   every run there fits.
 
-- The managed address range is `[0, capacity_bytes)`. Successful extents are
-  4 KiB aligned, in bounds, and never overlap another live allocation.
-- Requests need only 4 KiB alignment. An extent may cross bitmap words, L1
-  groups, and L2 regions. Search must not impose extra alignment or grouping
-  restrictions that hide otherwise usable contiguous space.
-- Allocation is all-or-nothing. Search must finish before committing, or undo
-  every temporary reservation before reporting failure. Failed requests leave
-  extents, usage, lifetime totals, and successful-operation counts unchanged.
-- `invalid_size` covers zero, sizes not divisible by 4 KiB, and sizes above
-  4 MiB. A valid request larger than a small test capacity reports
-  `no_contiguous_space`, not `invalid_size`.
-- `no_contiguous_space` means that no sufficiently long free range exists at
-  the operation's synchronization point. It is distinct from initialization
-  failure, metadata exhaustion, or a broken invariant.
-- Release rejects zero length, unaligned/out-of-range extents, lengths above
-  4 MiB, and ranges containing any already-free block as `invalid_extent`.
-  Validate the complete range before changing it. Bounds validation must not
-  rely on an unchecked `offset + size` addition.
-- Caller ownership is a precondition: release the original full extent once.
-  Occupancy alone cannot identify forged subranges, a different allocator's
-  coincidentally occupied range, or stale extents after address reuse. Full
-  identity validation would require another contract and a metadata budget.
-- Each public operation has a single logical observation/commit point. A mutex
-  around search, bitmap/index updates, and counters is a suitable first
-  implementation. Snapshot fields describe one consistent state.
-- Construction/destruction must not overlap other calls. Destruction invalidates
-  all extents from the instance. Callers synchronize transfer of their own
-  extent records independently of the allocator's internal lock.
+It fails only when no free run of n blocks exists anywhere, so "full" keeps its
+exact meaning. The chosen run is always in the same class as the best-fit run (the
+shortest run of at least n blocks): if n's own class holds a fitting run, so does
+the best fit; otherwise the best fit lies in the smallest non-empty larger class.
+Below 1024 blocks a class spans at most 1/16 of its minimum length, so good fit
+differs from best fit only within that slack, while all memory stays fixed.
 
-## Accounting
+**Updates.** Every L0 change refreshes, under the same lock: the touched L1
+entries (at most 3), the touched L2 bits (at most 2), and the class bits of the
+groups holding run starts in `[first - 1023, first + count]`. A run starting
+further left that reaches the change is at least 1024 blocks long before and after,
+so its class cannot change. Search is read-only; allocate and release validate
+input before locking and check the whole range before changing anything.
 
-From an empty allocator:
+**Concurrency.** One mutex covers search, commit, and counters, so each call has
+one commit point and snapshots are consistent. The measurements below are
+single-threaded so the state at the first failure is exact. Under contention, though,
+the lock does not scale (`./build/release/thread_scaling`, 64 GiB at ~50 % use,
+balanced allocate/release, 10 hardware threads):
 
-- `used_bytes = total_allocated_bytes - total_released_bytes`.
-- `live_allocations = successful_allocations - successful_releases`.
-- `capacity_bytes - used_bytes` is total free space, not its largest contiguous
-  interval.
-- Lifetime totals count successful requests only. Releasing space does not
-  decrease `total_allocated_bytes`.
+| Threads | 1 | 2 | 4 | 8 |
+| --- | --- | --- | --- | --- |
+| Total Mops/s | 1.70 | 1.07 | 0.70 | 0.56 |
 
-Use 64-bit counters and keep benchmark runs within their representable range.
-Failure counts belong to the workload runner; this keeps successful-operation
-accounting independent of failure attempts and makes the first failing request
-easy to record separately.
+Most of the extra time is spent in the kernel waiting on the mutex (50 s of 65 s
+CPU time was system time). Calls stay correct (see `allocator_concurrency`), but
+throughput falls about 3x with 8 threads; see [Limitations](#limitations).
 
-`metadata_bytes` is the allocator's current reserved bookkeeping memory: the
-allocator/implementation objects and the allocated capacities of owned bitmap,
-index, and any other bookkeeping buffers. Count reserved capacity, not merely
-occupied elements. `peak_metadata_bytes` is its high-water mark. These are
-accounting estimates, excluding host heap allocator overhead, the caller's
-extent records, thread stacks, and process-wide RSS. Keep them distinct from an
-OS memory measurement.
+### Why good fit: measured, not assumed
 
-The public `Extent` contains two 64-bit byte values; on the intended 64-bit
-platforms it is normally 16 bytes, not the earlier draft's compact 8-byte block
-handle. Use its actual `sizeof` and container capacity when estimating runner
-memory. A full 4 KiB-only workload has 2^28 live records: at 16 bytes each that
-is 4 GiB before container slack. The runner can later choose its own compact
-block-based record without changing the public interface.
+The exercise weights utilization and speed with bounded memory. Each step below
+was measured with the same seeds and request sequences (`run_until_full` drives
+the real allocator and an extent-map simulator with identical operations).
 
-## Implementation reference
+| Policy | Utilization (4 GiB, seeds 1-5, mean) small / large / uniform / bimodal | Memory | Search |
+| --- | --- | --- | --- |
+| First fit (lowest address) | 95.1 / 91.7 / 91.2 / 99.5 | fixed | rescans from block 0: 134 s for `small` at 16 GiB, super-linear |
+| Next fit (Ceph-style cursor) | 88.9 / 84.4 / 82.9 / 80.0 | fixed | fast |
+| Best fit (exact, extent tree) | 98.4 / 95.5 / 96.1 / 99.8 | grows with free extents: ~9M at 1 TiB for `small` | fast |
+| Pure TLSF class search | 79.1 / 75.8 / 75.4 / 99.5 | fixed | fast |
+| **Good fit, 112 classes (this library)** | **98.4 / 95.6 / 96.3 / 99.8** | **fixed** | **fast** |
 
-The main reference is Ceph BlueStore's `BitmapAllocator`, pinned to commit
-`25b650028997fdfd5c5a2ca0813d7400551929df`:
+- Next fit scatters small allocations over the whole disk and breaks up the holes
+  large requests need; it was implemented and rejected (branch
+  `experiment/next-fit`).
+- First fit packs low addresses well but splits big holes for small requests when
+  an exact hole exists elsewhere; best fit avoids that, worth 3-5 points here.
+- Pure TLSF rounds a request up to a class whose members all fit, skipping
+  exactly-fitting holes in its own class. Checking the own class first fixes it.
+- Classes trade memory for accuracy: 36 classes stay within ~2.3 points of best
+  fit in the worst seed, 64 within ~0.5, 112 within ~0.4 (0.02 at 16 GiB).
 
-- [Public allocator contract](https://github.com/ceph/ceph/blob/25b650028997fdfd5c5a2ca0813d7400551929df/src/os/bluestore/Allocator.h)
-- [Bitmap allocator wrapper](https://github.com/ceph/ceph/blob/25b650028997fdfd5c5a2ca0813d7400551929df/src/os/bluestore/BitmapAllocator.cc)
-- [Hierarchical bitmap implementation](https://github.com/ceph/ceph/blob/25b650028997fdfd5c5a2ca0813d7400551929df/src/os/bluestore/fastbmap_allocator_impl.h)
+The allocator and the simulator's `good_fit_own_class` are independent
+implementations of the same policy; tests require identical placements.
 
-Borrow the compact bitmap, hierarchical summaries, and synchronized updates.
-Ceph permits multiple extents and partial allocation; this interface requires
-one complete contiguous extent. Its summaries do not store exact longest-free
-runs, so a complete search must still inspect partial regions and preserve runs
-across group boundaries. Ceph's performance and historical memory figures are
-not measurements of this project.
+### Why not reuse Ceph's design as is
 
-## Candidate's next steps
+The starting reference was Ceph BlueStore's `BitmapAllocator` (pinned to
+`25b650028997fdfd5c5a2ca0813d7400551929df`). Checked against that source:
 
-1. Implement complete contiguous-space search using hierarchical first-fit,
-   then add allocation and release with synchronized bitmap/index/counter
-   updates. Add the exact largest-free-extent diagnostic separately.
-2. Use a small independent occupancy model to verify bounds, alignment,
-   non-overlap, reuse, failure atomicity, and complete contiguous-space search.
-   Include cross-word/group/region boundaries and concurrent calls.
-3. Write a workload runner that records successful live allocations and deletes
-   a uniformly chosen live record. Stop at the first valid allocation returning
-   `no_contiguous_space`; record invalid input or internal failures separately.
-4. At that failure, record `snapshot()` and `largest_free_extent_bytes()` after
-   stopping and joining workload threads. For exact failure-time capacity
-   comparisons, first use a single-threaded runner so that no later operation
-   changes the failure state. Measure concurrent throughput separately.
-5. Report utilization (`used / capacity`), cumulative successful allocated
-   bytes, metadata accounting, runner memory, and process RSS separately.
+- `allocate(want, unit, max_alloc, hint, PExtentVector*)` may return several
+  extents, so Ceph rarely needs one long run. This exercise requires one.
+- Its L1 stores only full/partial/free states and no run lengths, and it searches
+  from a `last_pos` hint (next fit), which is what this project measured above.
+- Its default allocator is `hybrid` (`bluestore_allocator: hybrid`): an AVL extent
+  tree with a bitmap fallback past `bluestore_hybrid_alloc_mem_cap` (64 MiB). The
+  AVL allocator switches from cursor first fit to best fit when the largest free
+  chunk falls below 128 KiB or free space below 4 %.
 
-Initialization tests are not evidence of allocation correctness, concurrent
-allocation safety, fragmentation behavior, or throughput. There is no workload
-runner or allocator performance measurement at this checkpoint.
+Related ideas this design draws on: Linux's free-gap search over an address-ordered
+augmented tree (`rb_subtree_gap`, later the maple tree), Stephenson's "Fast Fits"
+(SOSP 1983) for fast address-ordered fits, and TLSF's segregated size classes
+(Masmano et al., 2004). Wilson et al. (1995) survey fragmentation by policy.
+
+## Workload runner
+
+`tools/workload.hpp` runs random writes and deletes until the first allocation
+fails with `no_contiguous_space`. Each step deletes a uniformly chosen live record
+with probability p (swap-remove, O(1)), otherwise writes a request drawn from the
+scenario's size mix. Records are 8 bytes (32-bit block, 16-bit length).
+
+| Scenario | Request sizes (4 KiB blocks) | p | Models |
+| --- | --- | --- | --- |
+| `fixed-1m` | 256 | 0.49 | fixed-size chunk store |
+| `small` | uniform 1-16 | 0.45 | small files, metadata |
+| `large` | uniform 256-1024 | 0.49 | video, backup chunks |
+| `uniform` | uniform 1-1024 | 0.49 | no particular pattern |
+| `bimodal` | 90 % 1-4, 10 % 1024 | 0.49 | mostly tiny, some 4 MiB |
+
+Usage grows by (1 - 2p) mean requests per step while (1 - p) is allocated, so at
+full `total_allocated ≈ (1 - p) / (1 - 2p) × used`: 25.5 for p = 0.49 and 5.5 for
+p = 0.45. The runner prints the measured ratio next to this prediction as a
+self-check; it converges as capacity grows (±25 % at 1 GiB, ±4 % at 64 GiB).
+`small` uses p = 0.45 to bound its step count.
+
+### Results
+
+1 TiB (2^28 blocks), seed 1, one scenario per process, release build, commit
+`84d965b` (allocation code unchanged since). "Full" is the first valid request
+that found no contiguous space; utilization is used / capacity at that moment.
+
+| Scenario | Utilization | Allocated total | total/used (predicted) | Allocations | Releases | Failing request | Largest free at full | Time |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `fixed-1m` | 100.000 % | 25.63 TiB | 25.63 (25.50) | 26.9 M | 25.8 M | 1024 KiB | 0 | 28.7 s |
+| `small` | 98.472 % | 5.42 TiB | 5.50 (5.50) | 171.2 M | 140.1 M | 52 KiB | 48 KiB | 188.5 s |
+| `large` | 97.463 % | 25.00 TiB | 25.65 (25.50) | 10.5 M | 10.1 M | 3796 KiB | 3540 KiB | 15.2 s |
+| `uniform` | 98.300 % | 25.28 TiB | 25.71 (25.50) | 13.2 M | 12.7 M | 4064 KiB | 3776 KiB | 20.5 s |
+| `bimodal` | 99.986 % | 25.56 TiB | 25.57 (25.50) | 65.6 M | 63.0 M | 4096 KiB | 2080 KiB | 67.2 s |
+
+Memory, kept separate because they measure different things:
+
+| Scenario | Allocator metadata (`snapshot`) | Runner records (vector capacity) | Process peak RSS (OS) |
+| --- | --- | --- | --- |
+| `fixed-1m` | 39.2 MiB | 8 MiB | 54.9 MiB |
+| `small` | 39.2 MiB | 256 MiB | 281.9 MiB |
+| `large` | 39.2 MiB | 4 MiB | 48.2 MiB |
+| `uniform` | 39.2 MiB | 4 MiB | 48.9 MiB |
+| `bimodal` | 39.2 MiB | 32 MiB | 67.8 MiB |
+
+The allocator's 39.2 MiB is L0 (32 MiB) plus the class index (7.1 MiB) plus L1/L2,
+the same in every scenario and at every fill level. Runner records are 8 bytes
+each; `small` keeps about 31 M live records at full.
+
+Reading the numbers:
+
+- Each failure is genuine: the failing request is larger than the largest free
+  run left (e.g. `uniform` failed a 4064 KiB request with 3776 KiB the longest).
+- Mixes containing small requests (`small`, `bimodal`) fill almost completely:
+  small requests keep filling holes. `large` is lowest because 1-4 MiB requests
+  cannot use holes below 1 MiB.
+- The measured total/used is within 0.8 % of (1 - p) / (1 - 2p) at 1 TiB, so the
+  runner's delete probability behaves as designed.
+- Throughput is 1.3-1.9 M operations/s single-threaded, including the runner.
+
+## Tests
+
+Behaviors were written test-first where a stub could show the failure, and every
+test is checked against an independent brute-force model or the policy simulator.
+Each decision was then hand-mutated to confirm some test fails (tests that passed
+on first run, such as the class index and concurrency tests, were validated this
+way); equivalent mutants are explained in commit messages.
+
+| Test | Covers |
+| --- | --- |
+| `allocator_initialization` | 17 capacities around word/group/region edges, invalid capacities |
+| `allocator_search` | free-space walk and largest free extent vs brute force, boundary layouts |
+| `allocator_allocate` | input errors, accounting, failure atomicity, summary refresh, random layouts vs the policy model |
+| `allocator_release` | reuse, merge, all invalid extents, 20k random mixed operations vs the model |
+| `allocator_size_class` | class rule and per-group classes vs brute force |
+| `allocator_class_index` | incremental index equals a rebuild after every random step |
+| `allocator_good_fit` | search equals the simulator on 40 random layouts |
+| `allocator_concurrency` | 8 threads, no overlapping extents (atomic ownership map), consistent snapshots, summaries intact |
+| `workload`, `extent_sim` | runner semantics; simulator equals the allocator exactly |
+
+UBSan: configure `build/ubsan` with `-fsanitize=undefined
+-fno-sanitize-recover=all` (see `AGENTS.md`). ASan and TSan could not run on the
+development machine (macOS, Darwin 27): even an empty program hangs under ASan and
+crashes under TSan, with both the flake's clang and Apple clang 17. The
+concurrency test instead checks non-overlap with an atomic ownership map; removing
+the allocate lock makes it crash on every run.
+
+## Limitations
+
+- One mutex: calls are safe but serialized, and contention lowers total
+  throughput (1.70 Mops/s with 1 thread, 0.56 with 8). Sharding by address range
+  is the planned scaling path; its costs (no extent across a shard edge, and
+  "full" then needs every shard to fail) have not been measured.
+- Addresses only, no persistence or crash consistency.
+- `release` trusts ownership: it detects free blocks in the range but not a forged
+  subrange of someone else's live extent.
+- Memory is fixed but linear in capacity (~39 MiB per TiB); an extent tree would be
+  smaller on a nearly empty disk and larger on a fragmented one.
