@@ -111,8 +111,11 @@ binary of whatever was built last.
 
 ## Known issues
 
-- ASan hangs during runtime initialization on this toolchain; ASan results do not
-  count until that is fixed. TSan is not set up yet.
+- Sanitizer runtimes other than UBSan do not work on this machine (Darwin 27): an
+  empty `int main() {}` hangs under ASan and segfaults under TSan with the flake's
+  clang; Apple clang 17's TSan aborts with "interceptors not installed" even with
+  `DYLD_INSERT_LIBRARIES`. Concurrency is covered by `allocator_concurrency`
+  (atomic ownership map; it crashes every time the allocate lock is removed).
 - Rejected alternatives, with data in git history: next fit (`experiment/next-fit`,
   -5 to -20 utilization points), first fit (-3 to -5 points vs best fit and
   super-linear search time), pure TLSF class search (75-79% utilization).
