@@ -45,7 +45,7 @@ binary of whatever was built last.
 | `src/allocator_impl.hpp` | Private `Allocator::Impl`: layout constants, L0/L1/L2 arrays, counters, mutex. |
 | `src/allocator.cpp` | Initialization, summary and class-index refresh, good-fit search, free-space walk (largest run), range helpers, public operations. |
 | `tools/workload.{hpp,cpp}` | Workload core: scenarios, live records, `run_until_full`. Public allocator API only. |
-| `experiments/` | Policy simulator (`ExtentSim`: first/next/best fit over an extent map) and `policy_compare`. Not part of the library. |
+| `experiments/` | Policy simulator (`ExtentSim`), `policy_compare`, and `thread_scaling` (lock throughput). Not part of the library. |
 | `tests/allocator_test_access.hpp` | Test-only friend accessor (read layout, replace L0). Never used by the library. |
 | `tests/<unit>_test.cpp` | One executable per unit; register with `add_allocator_test(<unit>)` in `CMakeLists.txt`. |
 
