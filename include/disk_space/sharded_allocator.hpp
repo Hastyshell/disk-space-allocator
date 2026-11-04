@@ -15,12 +15,13 @@ namespace disk_space {
 //
 // Differences from a single Allocator:
 // - An extent never crosses a shard boundary.
-// - allocate keeps good fit's size-class choice across shards: it uses the calling
-//   thread's home shard (assigned round-robin on first use) when that shard has a
-//   free run of the request's own class, the best class possible; otherwise it
-//   takes the shard whose best run has the smallest class. It reports
-//   no_contiguous_space only after every shard failed. Under concurrency the
-//   shards are checked one after another, not at one instant.
+// - allocate approximates good fit across shards without a global lock: it uses
+//   the calling thread's home shard (assigned round-robin on first use) when that
+//   shard has a free run of the request's own class, the best class possible;
+//   otherwise the shard whose lock-free class mask shows the smallest class that
+//   surely fits. Only if no shard shows one does it search every shard under its
+//   lock. It reports no_contiguous_space only after every shard failed. Under
+//   concurrency the shards are checked one after another, not at one instant.
 // - snapshot() sums per-shard snapshots; each is consistent, the sum is exact
 //   only when no other thread is changing the allocator.
 // - largest_free_extent_bytes() is the largest allocatable extent: the maximum

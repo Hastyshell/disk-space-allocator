@@ -15,6 +15,7 @@
 #include <utility>
 #include <vector>
 
+#include "allocator_test_access.hpp"
 #include "workload.hpp"
 
 namespace {
@@ -139,6 +140,87 @@ void shard_choice_follows_size_class() {
     const auto five = allocator.allocate(5 * block_size_bytes);
     require(five && five->offset_bytes == (five_base + 1) * block_size_bytes,
             "5 blocks should take the 5-block hole");
+  }
+}
+
+// Fills `shards` shards of 256 blocks with 1-block extents, then opens holes:
+// holes[k] lists (offset within shard, length) for shard k. Returns the allocator.
+std::unique_ptr<ShardedAllocator> with_holes(
+    const std::vector<std::vector<std::pair<std::uint64_t, std::uint64_t>>>& holes) {
+  constexpr std::uint64_t per_shard = 256;
+  const auto shards = holes.size();
+  auto allocator =
+      std::make_unique<ShardedAllocator>(shards * per_shard * block_size_bytes, shards);
+  std::vector<Extent> blocks;
+  for (std::uint64_t i = 0; i < shards * per_shard; ++i) {
+    const auto e = allocator->allocate(block_size_bytes);
+    require(e.has_value(), "setup: fill failed");
+    blocks.push_back(*e);
+  }
+  std::sort(blocks.begin(), blocks.end(),
+            [](Extent a, Extent b) { return a.offset_bytes < b.offset_bytes; });
+  for (std::size_t shard = 0; shard < shards; ++shard) {
+    for (const auto& [first, length] : holes[shard]) {
+      for (auto b = first; b < first + length; ++b) {
+        require(allocator->release(blocks[shard * per_shard + b]).has_value(), "open hole");
+      }
+    }
+  }
+  return allocator;
+}
+
+std::uint64_t shard_offset(std::size_t shard, std::uint64_t block) {
+  return (shard * 256 + block) * block_size_bytes;
+}
+
+// 32 and 33 blocks share a class, so the own class does not guarantee a fit.
+// Shard "short" has a 32-block hole (own class, too short) and a 34-block hole (a
+// larger class that surely fits); shard "fit" has a 33-block hole. Good fit takes
+// the 33: a choice from class masks alone would take the 34. Both mirrors checked.
+void own_class_fit_in_another_shard() {
+  require(disk_space::AllocatorTestAccess::size_class(32) ==
+              disk_space::AllocatorTestAccess::size_class(33),
+          "setup: 32 and 33 blocks should share a class");
+  for (const std::size_t fit : {0UL, 1UL}) {
+    std::vector<std::vector<std::pair<std::uint64_t, std::uint64_t>>> holes(2);
+    holes[1 - fit] = {{10, 32}, {100, 34}};
+    holes[fit] = {{150, 33}};
+    const auto allocator = with_holes(holes);
+    const auto e = allocator->allocate(33 * block_size_bytes);
+    require(e && e->offset_bytes == shard_offset(fit, 150),
+            "33 blocks should take the 33-block hole");
+  }
+}
+
+// No shard has a run of the request's own class (35 blocks: class [34, 36)), so
+// the choice falls to the smallest class that surely fits: the 40-block hole, not
+// the 50-block hole in the other shard. Both mirrors checked.
+void smallest_sure_class_across_shards() {
+  for (const std::size_t small : {0UL, 1UL}) {
+    std::vector<std::vector<std::pair<std::uint64_t, std::uint64_t>>> holes(2);
+    holes[small] = {{20, 40}};
+    holes[1 - small] = {{20, 50}};
+    const auto allocator = with_holes(holes);
+    const auto e = allocator->allocate(35 * block_size_bytes);
+    require(e && e->offset_bytes == shard_offset(small, 20),
+            "35 blocks should take the 40-block hole");
+  }
+}
+
+// Four shards; three hold only 32-block holes (own class of 33, too short) and one
+// holds the only 33-block hole. Whichever shard is home, for some placement the
+// fitting shard lies beyond the bounded own-class probes, and nothing surely fits,
+// so only the locked search finds it. "Full" must still mean nothing fits.
+void locked_search_finds_the_last_fit() {
+  for (std::size_t fit = 0; fit < 4; ++fit) {
+    std::vector<std::vector<std::pair<std::uint64_t, std::uint64_t>>> holes(4);
+    for (std::size_t shard = 0; shard < 4; ++shard) {
+      holes[shard] = {{40, shard == fit ? 33U : 32U}};
+    }
+    const auto allocator = with_holes(holes);
+    const auto e = allocator->allocate(33 * block_size_bytes);
+    require(e && e->offset_bytes == shard_offset(fit, 40),
+            "33 blocks should find the only 33-block hole (shard " + std::to_string(fit) + ")");
   }
 }
 
@@ -274,6 +356,9 @@ int main() {
       {"extents stay inside shards", extents_stay_inside_shards},
       {"full means every shard fails", full_means_every_shard_fails},
       {"shard choice follows size class", shard_choice_follows_size_class},
+      {"own-class fit in another shard", own_class_fit_in_another_shard},
+      {"smallest sure class across shards", smallest_sure_class_across_shards},
+      {"locked search finds the last fit", locked_search_finds_the_last_fit},
       {"invalid input is rejected", invalid_input_is_rejected},
       {"one shard equals allocator", one_shard_equals_allocator},
       {"sharded runs fill genuinely", sharded_runs_fill_genuinely},
