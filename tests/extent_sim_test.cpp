@@ -86,6 +86,49 @@ void policies_choose_differently() {
   }
 }
 
+// Free extents [0, 5), [6, 10), [11, 19) in a 20-block space. With power-of-two
+// classes (k = 0), lengths 5 and 4 share class 4 and length 8 is class 8.
+std::uint64_t place(Policy policy, std::uint64_t request_blocks) {
+  ExtentSim sim(20 * block_size_bytes, policy, 0);
+  const auto a = allocate_blocks(sim, 5);  // [0, 5)
+  allocate_blocks(sim, 1);
+  const auto b = allocate_blocks(sim, 4);  // [6, 10)
+  allocate_blocks(sim, 1);
+  const auto c = allocate_blocks(sim, 8);  // [11, 19)
+  allocate_blocks(sim, 1);
+  const std::pair<std::uint64_t, std::uint64_t> holes[] = {{a, 5}, {b, 4}, {c, 8}};
+  for (const auto& [first, n] : holes) {
+    require(sim.release({first * block_size_bytes, n * block_size_bytes}).has_value(), "release");
+  }
+  return allocate_blocks(sim, request_blocks);
+}
+
+void good_fit_uses_size_classes() {
+  // 3 blocks: classes >= 3 start at class 4 = {[0,5), [6,10)}; lowest address wins.
+  require(place(Policy::best_fit, 3) == 6, "best fit: 3 blocks should take the 4-block hole");
+  require(place(Policy::good_fit, 3) == 0, "good fit: 3 blocks should take class 4's lowest");
+  require(place(Policy::good_fit_own_class, 3) == 0, "own-class good fit: 3 blocks");
+  // 5 blocks: the only class whose every member fits is class 8, but class 4 holds a 5.
+  require(place(Policy::best_fit, 5) == 0, "best fit: 5 blocks should take the exact hole");
+  require(place(Policy::good_fit, 5) == 11, "good fit: 5 blocks should take guaranteed class 8");
+  require(place(Policy::good_fit_own_class, 5) == 0, "own-class good fit: 5 fits in class 4");
+}
+
+// Class-based search must still report "full" only when nothing fits anywhere.
+void good_fit_never_fails_early() {
+  for (const auto policy : {Policy::good_fit, Policy::good_fit_own_class}) {
+    for (const unsigned sub_bits : {0U, 2U}) {
+      for (const auto& scenario : disk_space::workload::standard_scenarios()) {
+        ExtentSim sim(capacity, policy, sub_bits);
+        std::vector<Record> live;
+        const auto result = run_until_full(sim, scenario, 1, live);
+        require(result.failed_request_bytes > result.largest_free_extent_bytes,
+                scenario.name + ": good fit failed while a fitting extent existed");
+      }
+    }
+  }
+}
+
 void release_merges_and_rejects_overlap() {
   ExtentSim sim(8 * block_size_bytes, Policy::first_fit);
   const auto a = allocate_blocks(sim, 2);  // [0, 2)
@@ -106,6 +149,8 @@ int main() {
       {"first fit matches allocator", first_fit_matches_allocator},
       {"policies choose differently", policies_choose_differently},
       {"release merges and rejects overlap", release_merges_and_rejects_overlap},
+      {"good fit uses size classes", good_fit_uses_size_classes},
+      {"good fit never fails early", good_fit_never_fails_early},
   };
   for (const auto& [name, run] : cases) {
     try {
