@@ -1,7 +1,7 @@
 // Runs the standard scenarios until the first failed allocation and prints one
 // row per scenario. Single-threaded, so the state at "full" is exact.
 //
-//   workload_runner [--scenario NAME|all] [--seed N] [--capacity-gib G]
+//   workload_runner [--scenario NAME|all] [--seed N] [--capacity-gib G] [--shards N]
 
 #include <sys/resource.h>
 
@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstdint>
 #include <disk_space/allocator.hpp>
+#include <disk_space/sharded_allocator.hpp>
 #include <exception>
 #include <format>
 #include <iostream>
@@ -27,10 +28,11 @@ struct Options {
   std::string scenario = "all";
   std::uint64_t seed = 1;
   std::uint64_t capacity_gib = 1024;
+  std::uint64_t shards = 1;  // 1: plain Allocator; more: ShardedAllocator
 };
 
 constexpr std::string_view usage =
-    "usage: workload_runner [--scenario NAME|all] [--seed N] [--capacity-gib G]\n"
+    "usage: workload_runner [--scenario NAME|all] [--seed N] [--capacity-gib G] [--shards N]\n"
     "  scenarios: fixed-1m small large uniform bimodal (default: all)\n"
     "  capacity:  1..1024 GiB (default: 1024 = 1 TiB)\n";
 
@@ -66,6 +68,12 @@ std::optional<Options> parse_options(int argc, char** argv) {
         return std::nullopt;
       }
       options.capacity_gib = *gib;
+    } else if (flag == "--shards") {
+      const auto shards = parse_uint(value);
+      if (!shards || *shards < 1 || *shards > 1024) {
+        return std::nullopt;
+      }
+      options.shards = *shards;
     } else {
       return std::nullopt;
     }
@@ -109,8 +117,8 @@ void print_header() {
       "largest KiB", "meta MiB", "rec MiB", "RSS MiB", "seconds", "Mops/s");
 }
 
-void run_one(const Scenario& scenario, const Options& options) {
-  disk_space::Allocator allocator(options.capacity_gib << 30);
+template <typename Target>
+void run_on(Target& allocator, const Scenario& scenario, const Options& options) {
   std::vector<disk_space::workload::Record> live;
 
   const auto start = std::chrono::steady_clock::now();
@@ -132,6 +140,17 @@ void run_one(const Scenario& scenario, const Options& options) {
       static_cast<double>(ops) / elapsed.count() / 1e6);
 }
 
+void run_one(const Scenario& scenario, const Options& options) {
+  const auto capacity = options.capacity_gib << 30;
+  if (options.shards == 1) {
+    disk_space::Allocator allocator(capacity);
+    run_on(allocator, scenario, options);
+  } else {
+    disk_space::ShardedAllocator allocator(capacity, options.shards);
+    run_on(allocator, scenario, options);
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -146,7 +165,8 @@ int main(int argc, char** argv) {
     return 2;
   }
 
-  std::cout << std::format("capacity {} GiB, seed {}\n", options->capacity_gib, options->seed);
+  std::cout << std::format("capacity {} GiB, seed {}, shards {}\n", options->capacity_gib,
+                           options->seed, options->shards);
   std::cout << "total/used: measured (predicted by (1 - p) / (1 - 2p)); "
                "RSS: process peak so far\n";
   print_header();
