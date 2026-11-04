@@ -3,8 +3,10 @@
 C++23 learning project for the JuiceData contiguous disk-space allocation
 exercise. This checkpoint implements allocator construction, hierarchical
 bitmap initialization, destruction, consistent accounting snapshots,
-first-fit allocation, release, and the exact largest-free-extent diagnostic.
-Concurrent tests and the workload runner are not implemented yet.
+first-fit allocation, release, the exact largest-free-extent diagnostic, and
+the workload core (`tools/workload.hpp`: random writes and deletes until the
+first failed allocation). The runner command line, named scenarios, and
+concurrent tests are not implemented yet.
 
 ## Development environment
 
