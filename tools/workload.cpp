@@ -18,8 +18,10 @@ static_assert(default_capacity_bytes / block_size_bytes <=
               std::numeric_limits<std::uint32_t>::max());
 static_assert(max_request_blocks <= std::numeric_limits<std::uint16_t>::max());
 
+}  // namespace
+
 // Boundary check: after this, the loop trusts the scenario.
-void validate(const Allocator& allocator, const Scenario& scenario) {
+void validate_scenario(const Scenario& scenario) {
   const auto p = scenario.release_probability;
   if (!(p >= 0.0 && p < 0.5)) {  // written this way so NaN is rejected too
     throw std::invalid_argument(scenario.name + ": release probability must be in [0, 0.5)");
@@ -34,31 +36,22 @@ void validate(const Allocator& allocator, const Scenario& scenario) {
                                   std::to_string(max_request_blocks) + " with positive weight");
     }
   }
-  if (allocator.snapshot().used_bytes != 0) {
-    throw std::invalid_argument(scenario.name + ": allocator must start empty");
-  }
 }
 
-// Draws request sizes, in blocks: first a band by weight, then uniformly within it.
-class SizeSampler {
- public:
-  explicit SizeSampler(const std::vector<SizeBand>& bands) : bands_(bands) {
-    std::vector<double> weights;
-    for (const auto& band : bands) {
-      weights.push_back(band.weight);
-    }
-    pick_band_ = std::discrete_distribution<std::size_t>(weights.begin(), weights.end());
-  }
+namespace detail {
 
-  std::uint64_t operator()(std::mt19937_64& rng) {
-    const auto& band = bands_[pick_band_(rng)];
-    return std::uniform_int_distribution<std::uint64_t>(band.min_blocks, band.max_blocks)(rng);
+SizeSampler::SizeSampler(const std::vector<SizeBand>& bands) : bands_(bands) {
+  std::vector<double> weights;
+  for (const auto& band : bands) {
+    weights.push_back(band.weight);
   }
+  pick_band_ = std::discrete_distribution<std::size_t>(weights.begin(), weights.end());
+}
 
- private:
-  const std::vector<SizeBand>& bands_;
-  std::discrete_distribution<std::size_t> pick_band_;
-};
+std::uint64_t SizeSampler::operator()(std::mt19937_64& rng) {
+  const auto& band = bands_[pick_band_(rng)];
+  return std::uniform_int_distribution<std::uint64_t>(band.min_blocks, band.max_blocks)(rng);
+}
 
 Record to_record(Extent extent) {
   return {static_cast<std::uint32_t>(extent.offset_bytes / block_size_bytes),
@@ -69,19 +62,7 @@ Extent to_extent(Record record) {
   return {record.first_block * block_size_bytes, record.block_count * block_size_bytes};
 }
 
-// Deletes one uniformly chosen live record.
-void release_random(Allocator& allocator, std::vector<Record>& live, std::mt19937_64& rng) {
-  const auto index = std::uniform_int_distribution<std::size_t>(0, live.size() - 1)(rng);
-  const auto record = live[index];
-  // Swap-remove: O(1); order is irrelevant because picks are uniform.
-  live[index] = live.back();
-  live.pop_back();
-  if (!allocator.release(to_extent(record))) {
-    throw std::logic_error("allocator rejected the release of a live record");
-  }
-}
-
-}  // namespace
+}  // namespace detail
 
 double churn_factor(double release_probability) {
   return (1.0 - release_probability) / (1.0 - 2.0 * release_probability);
@@ -101,39 +82,6 @@ const std::vector<Scenario>& standard_scenarios() {
 
 double Result::utilization() const {
   return static_cast<double>(at_full.used_bytes) / static_cast<double>(at_full.capacity_bytes);
-}
-
-Result run_until_full(Allocator& allocator, const Scenario& scenario, std::uint64_t seed,
-                      std::vector<Record>& live) {
-  validate(allocator, scenario);
-  live.clear();
-  std::mt19937_64 rng(seed);
-  SizeSampler next_size(scenario.sizes);
-  std::bernoulli_distribution delete_next(scenario.release_probability);
-
-  for (;;) {
-    if (!live.empty() && delete_next(rng)) {
-      release_random(allocator, live, rng);
-      continue;
-    }
-    const auto size_bytes = next_size(rng) * block_size_bytes;
-    const auto extent = allocator.allocate(size_bytes);
-    if (extent) {
-      live.push_back(to_record(*extent));
-      continue;
-    }
-    // The size came from a validated band, so only "full" is a legitimate failure.
-    if (extent.error() != AllocationError::no_contiguous_space) {
-      throw std::logic_error("allocator rejected a valid request size");
-    }
-    // Single-threaded: nothing changes between the failure and these observations.
-    return Result{
-        .at_full = allocator.snapshot(),
-        .failed_request_bytes = size_bytes,
-        .largest_free_extent_bytes = allocator.largest_free_extent_bytes(),
-        .record_bytes = live.capacity() * sizeof(Record),
-    };
-  }
 }
 
 }  // namespace disk_space::workload
