@@ -1,6 +1,7 @@
 // Compares placement policies on the standard scenarios: the real allocator
-// (first fit) against the simulator's best fit and next fit. Every policy sees
-// the same request/delete sequence per seed, so differences are paired.
+// (good fit, 112 classes) against simulated policies. Every policy sees the same
+// request/delete sequence per seed, so differences are paired. The simulator's
+// own112 must equal the allocator column exactly.
 //
 //   policy_compare [--capacity-gib G] [--seeds N]
 
@@ -42,7 +43,7 @@ struct Sample {
 // One column of the report: the real allocator, or the simulator with a policy.
 struct Contender {
   const char* name;
-  std::optional<Policy> policy;  // nullopt: the real Allocator (first fit)
+  std::optional<Policy> policy;  // nullopt: the real Allocator (good fit, 112 classes)
   unsigned class_sub_bits = 2;
 };
 
@@ -78,7 +79,7 @@ int main(int argc, char** argv) {
   // fit (4 GiB: 75-79% for small/large/uniform with 11 classes), so the report keeps
   // the own-class variants. More classes approach best fit; exact lengths equal it.
   const std::vector<Contender> contenders{
-      {"first", std::nullopt},
+      {"allocator", std::nullopt},
       {"best", Policy::best_fit},
       {"own11", Policy::good_fit_own_class, 0},   // 11 power-of-two classes
       {"own36", Policy::good_fit_own_class, 2},   // exact below 8, then 4 per power of 2

@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "allocator_test_access.hpp"
+#include "extent_sim.hpp"
 
 namespace {
 
@@ -22,6 +23,8 @@ using disk_space::Allocator;
 using disk_space::block_size_bytes;
 using disk_space::Extent;
 using Access = disk_space::AllocatorTestAccess;
+using disk_space::experiments::ExtentSim;
+using disk_space::experiments::Policy;
 
 constexpr std::uint64_t blocks_per_l2_region = 131072;
 constexpr std::uint64_t kib = 1024;
@@ -179,22 +182,13 @@ void random_allocations_match_model() {
     }
     Allocator allocator(blocks * block_size_bytes);
     Access::set_l0(allocator, std::move(l0));
+    // The policy model: the simulator's good fit with the allocator's 112 classes.
+    ExtentSim model(free_blocks, Policy::good_fit_own_class, 4);
 
-    // Allocate until the first failure; every answer must match the model's first fit.
+    // Allocate until the first failure; every answer must match the model.
     for (int step = 0;; ++step) {
       const auto n = request_blocks(rng);
-      std::optional<std::uint64_t> expected;
-      for (std::uint64_t start = 0, length = 0, block = 0; block < blocks; ++block) {
-        length = free_blocks[block] ? length + 1 : 0;
-        if (length == 1) {
-          start = block;
-        }
-        if (length == n) {
-          expected = start;
-          break;
-        }
-      }
-
+      const auto expected = model.allocate(n * block_size_bytes);
       const auto result = allocator.allocate(n * block_size_bytes);
       const auto at = where + " step " + std::to_string(step) + " need " + std::to_string(n);
       if (!expected) {
@@ -202,9 +196,8 @@ void random_allocations_match_model() {
         break;
       }
       const auto extent = require_extent(result, at);
-      require(extent.offset_bytes == *expected * block_size_bytes, at + ": not the first fit");
+      require(extent.offset_bytes == expected->offset_bytes, at + ": not the model's good fit");
       require(extent.size_bytes == n * block_size_bytes, at + ": wrong size");
-      std::fill_n(free_blocks.begin() + static_cast<std::ptrdiff_t>(*expected), n, false);
       require_summaries_match_l0(allocator, blocks, at);
     }
   }

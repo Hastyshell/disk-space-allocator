@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "allocator_test_access.hpp"
+#include "extent_sim.hpp"
 
 namespace {
 
@@ -21,6 +22,8 @@ using disk_space::block_size_bytes;
 using disk_space::Extent;
 using disk_space::ReleaseError;
 using Access = disk_space::AllocatorTestAccess;
+using disk_space::experiments::ExtentSim;
+using disk_space::experiments::Policy;
 
 constexpr std::uint64_t blocks_per_l2_region = 131072;
 constexpr std::uint64_t mib = 1024 * 1024;
@@ -171,7 +174,8 @@ void random_mixed_operations_match_model() {
   std::bernoulli_distribution do_release(0.4);
 
   Allocator allocator(blocks * block_size_bytes);
-  std::vector<bool> free_blocks(blocks, true);
+  // The policy model: the simulator's good fit with the allocator's 112 classes.
+  ExtentSim model(blocks * block_size_bytes, Policy::good_fit_own_class, 4);
   std::vector<Extent> live;
   int failures = 0;
 
@@ -184,34 +188,17 @@ void random_mixed_operations_match_model() {
       live[index] = live.back();
       live.pop_back();
       release_ok(allocator, extent, at);
-      const auto first = extent.offset_bytes / block_size_bytes;
-      const auto count = extent.size_bytes / block_size_bytes;
-      for (auto block = first; block < first + count; ++block) {
-        free_blocks[block] = true;
-      }
+      require(model.release(extent).has_value(), at + ": model rejected the release");
     } else {
       const auto n = request_blocks(rng);
-      std::optional<std::uint64_t> expected;
-      for (std::uint64_t start = 0, length = 0, block = 0; block < blocks; ++block) {
-        length = free_blocks[block] ? length + 1 : 0;
-        if (length == 1) {
-          start = block;
-        }
-        if (length == n) {
-          expected = start;
-          break;
-        }
-      }
+      const auto expected = model.allocate(n * block_size_bytes);
       const auto result = allocator.allocate(n * block_size_bytes);
       require(result.has_value() == expected.has_value(), at + ": success differs from model");
       if (!result) {
         ++failures;
         continue;
       }
-      require(result->offset_bytes == *expected * block_size_bytes, at + ": not the first fit");
-      for (auto block = *expected; block < *expected + n; ++block) {
-        free_blocks[block] = false;
-      }
+      require(result->offset_bytes == expected->offset_bytes, at + ": not the model's good fit");
       live.push_back(*result);
     }
     require_summaries_match_l0(allocator, blocks, at);

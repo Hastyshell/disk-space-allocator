@@ -298,29 +298,6 @@ std::optional<std::size_t> Allocator::Impl::next_group_with_class(std::size_t si
 
 namespace {
 
-// The free run that ends at the current scan position. It survives word,
-// L1-group, and L2-region boundaries; only a non-free block breaks it.
-class FreeRun {
- public:
-  explicit FreeRun(std::uint64_t needed_blocks) : needed_blocks_(needed_blocks) {}
-
-  // Appends count free blocks beginning at first; true once the run is long enough.
-  bool extend(std::uint64_t first, std::uint64_t count) {
-    if (length_ == 0) {
-      start_ = first;
-    }
-    length_ += count;
-    return length_ >= needed_blocks_;
-  }
-  void reset() { length_ = 0; }
-  [[nodiscard]] std::uint64_t start() const { return start_; }
-
- private:
-  std::uint64_t needed_blocks_;
-  std::uint64_t start_ = 0;
-  std::uint64_t length_ = 0;
-};
-
 // Walks one L0 word from bit 0 (lowest address) upward, one same-value run at a time.
 // Bits shifted in from above are zero, so a run never reads past bit 63.
 //
@@ -390,14 +367,6 @@ bool Allocator::Impl::walk_free_space(Sink& run) const {
     }
   }
   return false;
-}
-
-std::optional<std::uint64_t> Allocator::Impl::find_first_fit(std::uint64_t needed_blocks) const {
-  FreeRun run(needed_blocks);
-  if (walk_free_space(run)) {
-    return run.start();
-  }
-  return std::nullopt;
 }
 
 namespace {
@@ -479,7 +448,7 @@ std::expected<Extent, AllocationError> Allocator::allocate(std::uint64_t size_by
   // One lock covers search and commit, so no other call can take the range in between.
   std::lock_guard lock(impl_->mutex);
   // Search is read-only: on failure, nothing has been changed.
-  const auto first_block = impl_->find_first_fit(needed_blocks);
+  const auto first_block = impl_->find_good_fit(needed_blocks);
   if (!first_block) {
     return std::unexpected(AllocationError::no_contiguous_space);
   }

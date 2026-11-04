@@ -18,7 +18,6 @@ using Access = disk_space::AllocatorTestAccess;
 using Range = std::pair<std::uint64_t, std::uint64_t>;  // [first, end) in blocks
 
 constexpr std::uint64_t blocks_per_l2_region = 131072;  // 512 MiB
-constexpr std::uint64_t max_request_blocks = 1024;      // 4 MiB
 
 void require(bool condition, const std::string& message) {
   if (!condition) {
@@ -39,29 +38,6 @@ std::vector<std::uint64_t> pack_l0(const std::vector<bool>& free_blocks) {
     }
   }
   return words;
-}
-
-// Brute force: answer[n] is the lowest start of n free blocks, for n in [1, 1024].
-std::vector<std::optional<std::uint64_t>> oracle(const std::vector<bool>& free_blocks) {
-  std::vector<std::optional<std::uint64_t>> answer(max_request_blocks + 1);
-  std::uint64_t block = 0;
-  while (block < free_blocks.size()) {
-    if (!free_blocks[block]) {
-      ++block;
-      continue;
-    }
-    const auto start = block;
-    while (block < free_blocks.size() && free_blocks[block]) {
-      ++block;
-    }
-    const auto length = std::min(block - start, max_request_blocks);
-    for (std::uint64_t n = 1; n <= length; ++n) {
-      if (!answer[n]) {
-        answer[n] = start;
-      }
-    }
-  }
-  return answer;
 }
 
 // Brute force: the length of the longest run of free blocks, uncapped.
@@ -91,6 +67,8 @@ struct Query {
   std::optional<std::uint64_t> expected;
 };
 
+// Each layout below has a single fitting run per query (or the lowest one is also
+// the best class match), so first fit and good fit agree on the expected start.
 struct BoundaryCase {
   const char* name;
   std::uint64_t blocks;
@@ -102,7 +80,7 @@ void check_boundary_case(const BoundaryCase& test_case) {
   disk_space::Allocator allocator(test_case.blocks * disk_space::block_size_bytes);
   set_free_ranges(allocator, test_case.blocks, test_case.free_ranges);
   for (const auto& query : test_case.queries) {
-    const auto actual = Access::find_first_fit(allocator, query.needed_blocks);
+    const auto actual = Access::find_good_fit(allocator, query.needed_blocks);
     require(actual == query.expected, "need " + std::to_string(query.needed_blocks) +
                                           ": expected " + describe(query.expected) + ", got " +
                                           describe(actual));
@@ -129,7 +107,9 @@ std::vector<bool> random_pattern(std::mt19937_64& rng, std::uint64_t blocks) {
   return free_blocks;
 }
 
-void check_random_patterns() {
+// Random layouts: the exact largest free extent. (Placement on random layouts is
+// checked against the policy simulator in allocator_good_fit_test.)
+void check_random_largest_free_extent() {
   constexpr std::uint64_t seed = 20261104;
   constexpr int pattern_count = 200;
   // Two full L2 regions plus a tail that ends inside an L0 word.
@@ -139,18 +119,10 @@ void check_random_patterns() {
     const auto free_blocks = random_pattern(rng, blocks);
     disk_space::Allocator allocator(blocks * disk_space::block_size_bytes);
     Access::set_l0(allocator, pack_l0(free_blocks));
-    const auto expected = oracle(free_blocks);
     const auto longest = longest_run(free_blocks) * disk_space::block_size_bytes;
     require(allocator.largest_free_extent_bytes() == longest,
             "seed " + std::to_string(seed) + " pattern " + std::to_string(pattern) +
                 ": largest free extent expected " + std::to_string(longest));
-    for (std::uint64_t n = 1; n <= max_request_blocks; ++n) {
-      const auto actual = Access::find_first_fit(allocator, n);
-      require(actual == expected[n], "seed " + std::to_string(seed) + " pattern " +
-                                         std::to_string(pattern) + " need " + std::to_string(n) +
-                                         ": expected " + describe(expected[n]) + ", got " +
-                                         describe(actual));
-    }
   }
 }
 
@@ -240,7 +212,7 @@ int main() {
 
   try {
     const disk_space::Allocator full_size;  // fresh 1 TiB: no repacking needed
-    require(Access::find_first_fit(full_size, 1024) == 0, "fresh 1 TiB allocator has no fit at 0");
+    require(Access::find_good_fit(full_size, 1024) == 0, "fresh 1 TiB allocator has no fit at 0");
     std::cout << "PASS: entirely free 1 TiB\n";
   } catch (const std::exception& error) {
     std::cerr << "FAIL: entirely free 1 TiB: " << error.what() << '\n';
@@ -256,8 +228,8 @@ int main() {
   }
 
   try {
-    check_random_patterns();
-    std::cout << "PASS: random patterns match brute force\n";
+    check_random_largest_free_extent();
+    std::cout << "PASS: random largest free extent matches brute force\n";
   } catch (const std::exception& error) {
     std::cerr << "FAIL: random patterns: " << error.what() << '\n';
     return 1;
