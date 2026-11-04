@@ -4,7 +4,8 @@ A C++23 library that allocates contiguous extents from the address range
 `[0, 1 TiB)` in 4 KiB blocks (requests of 4 KiB to 4 MiB), with a workload runner
 that measures utilization, cumulative allocated bytes, and memory when the disk
 first fills. It manages addresses only: no disk I/O and no persistence. Calls are
-thread-safe (one mutex). No third-party libraries.
+thread-safe: `Allocator` uses one mutex; `ShardedAllocator` splits the range into
+shards for concurrent callers. No third-party libraries.
 
 **Result (1 TiB, seed 1, release build):** utilization at the first failed write is
 97.5-100 % across five scenarios, four of them allocate more than 25 TiB in total
@@ -25,7 +26,8 @@ cmake --preset release && cmake --build --preset release
 ```
 
 `workload_runner` flags: `--scenario fixed-1m|small|large|uniform|bimodal|all`,
-`--seed N` (default 1), `--capacity-gib G` (1..1024, default 1024). Peak RSS is a
+`--seed N` (default 1), `--capacity-gib G` (1..1024, default 1024), `--shards N`
+(default 1 = plain `Allocator`). Peak RSS is a
 per-process high-water mark, so run one scenario per process to measure it.
 
 ## Interface
@@ -81,19 +83,40 @@ further left that reaches the change is at least 1024 blocks long before and aft
 so its class cannot change. Search is read-only; allocate and release validate
 input before locking and check the whole range before changing anything.
 
-**Concurrency.** One mutex covers search, commit, and counters, so each call has
-one commit point and snapshots are consistent. The measurements below are
-single-threaded so the state at the first failure is exact. Under contention, though,
-the lock does not scale (`./build/release/thread_scaling`, 64 GiB at ~50 % use,
-balanced allocate/release, 10 hardware threads):
+**Concurrency.** `Allocator` holds one mutex over search, commit, and counters,
+so each call has one commit point and snapshots are consistent. The measurements
+below are single-threaded so the state at the first failure is exact.
+
+Under contention one lock does not scale, so `ShardedAllocator`
+(`include/disk_space/sharded_allocator.hpp`) splits the range into N `Allocator`
+shards (default 16) with separate locks. Placing by "home shard first" would be
+good fit inside one shard, which splits large holes while exact holes sit in other
+shards; it measured 3-5 utilization points lower. Instead each allocation:
+
+1. uses the thread's home shard if it has a run of the request's own class (the
+   best class possible);
+2. else checks up to 2 other shards whose published class masks show that class,
+   with `try_lock`, skipping busy ones;
+3. else takes the shard whose mask shows the smallest class that surely fits;
+4. rarely, searches every shard under its lock, so "full" still means nothing fits.
+
+Masks are lock-free hints (two atomic words per shard, changed only when a class
+empties or fills); every choice is re-checked under the chosen shard's lock.
+
+Throughput, total M operations/s (`./build/release/thread_scaling`, 64 GiB at
+~50 % use, balanced allocate/release, 10 hardware threads):
 
 | Threads | 1 | 2 | 4 | 8 |
 | --- | --- | --- | --- | --- |
-| Total Mops/s | 1.70 | 1.07 | 0.70 | 0.56 |
+| `Allocator` (one lock) | 1.78 | 1.09 | 0.70 | 0.56 |
+| `ShardedAllocator`, 16 shards | 1.89 | 2.42 | 3.14 | 2.39 |
+| Home-first shards (not kept: −3 to −5 points utilization) | 2.13 | 2.16 | 3.02 | 4.80 |
+| One private allocator per thread (no sharing; ceiling) | 1.81 | 3.87 | 8.64 | 11.71 |
 
-Most of the extra time is spent in the kernel waiting on the mutex (50 s of 65 s
-CPU time was system time). Calls stay correct (see `allocator_concurrency`), but
-throughput falls about 3x with 8 threads; see [Limitations](#limitations).
+Utilization with 16 shards, single-threaded, vs one `Allocator` (64 GiB, seed 1):
+`small` 98.480 vs 98.484, `large` 97.170 vs 97.238, `uniform` 97.511 vs 97.834,
+`bimodal` and `fixed-1m` equal. Cross-shard work (probes, and releases of extents
+in other shards) keeps it below the private ceiling.
 
 ### Why good fit: measured, not assumed
 
@@ -219,6 +242,7 @@ way); equivalent mutants are explained in commit messages.
 | `allocator_class_index` | incremental index equals a rebuild after every random step |
 | `allocator_good_fit` | search equals the simulator on 40 random layouts |
 | `allocator_concurrency` | 8 threads, no overlapping extents (atomic ownership map), consistent snapshots, summaries intact |
+| `sharded_allocator` | shard geometry, "full" only when every shard fails, each shard-choice path (over all placements), 1 shard == plain allocator, 8-thread stress |
 | `workload`, `extent_sim` | runner semantics; simulator equals the allocator exactly |
 
 UBSan: configure `build/ubsan` with `-fsanitize=undefined
@@ -230,12 +254,15 @@ the allocate lock makes it crash on every run.
 
 ## Limitations
 
-- One mutex: calls are safe but serialized, and contention lowers total
-  throughput (1.70 Mops/s with 1 thread, 0.56 with 8). Sharding by address range
-  is the planned scaling path; its costs (no extent across a shard edge, and
-  "full" then needs every shard to fail) have not been measured.
+- Concurrency: `ShardedAllocator` reaches 3.1 M operations/s with 4 threads and
+  2.4 with 8, about 4x one lock but well below the no-sharing ceiling, because
+  keeping good fit's class choice needs some cross-shard work. Extents never cross
+  a shard edge, and under concurrency "full" is checked shard by shard, not at one
+  instant.
 - Addresses only, no persistence or crash consistency.
-- `release` trusts ownership: it detects free blocks in the range but not a forged
-  subrange of someone else's live extent.
+- `release` trusts ownership by design: it detects free blocks in the range (e.g. a
+  double release before reuse) but not a forged subrange or a stale extent after the
+  space was reused. A start bitmap would catch subranges for +32 MiB; stale extents
+  of identical geometry need per-allocation identity, which breaks fixed memory.
 - Memory is fixed but linear in capacity (~39 MiB per TiB); an extent tree would be
   smaller on a nearly empty disk and larger on a fragmented one.
