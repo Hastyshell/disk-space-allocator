@@ -1,0 +1,334 @@
+#include <algorithm>
+#include <bit>
+#include <cstddef>
+#include <cstdint>
+#include <disk_space/allocator.hpp>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
+
+#include "allocator_impl.hpp"
+
+namespace disk_space {
+namespace {
+
+// Bit layout used throughout: block b lives in l0[b / 64] at bit b % 64.
+// Bit 0 is the least significant bit and the lowest address in that word.
+// Example: block 130 -> l0[2], bit 2 (130 = 2 * 64 + 2).
+
+// 0xFFFF'FFFF'FFFF'FFFF: all 64 bits set, so all 64 blocks are free.
+constexpr auto all_free_word = std::numeric_limits<std::uint64_t>::max();
+
+// Ceiling division: 70 blocks need 70 / 64 = 1, plus 1 for the remainder 6, so 2 words.
+constexpr std::uint64_t divide_round_up(std::uint64_t value, std::uint64_t divisor) {
+  return value / divisor + (value % divisor != 0);
+}
+
+std::uint64_t checked_block_count(std::uint64_t capacity_bytes) {
+  if (capacity_bytes == 0 || capacity_bytes > default_capacity_bytes ||
+      capacity_bytes % block_size_bytes != 0) {
+    throw std::invalid_argument("capacity must be a positive 4 KiB multiple, at most 1 TiB");
+  }
+  return capacity_bytes / block_size_bytes;
+}
+
+}  // namespace
+
+Allocator::Impl::Impl(std::uint64_t capacity_bytes)
+    : block_count(checked_block_count(capacity_bytes)),
+      l0(divide_round_up(block_count, bits_per_word), 0),
+      l1(divide_round_up(block_count, blocks_per_l1_group * l1_entries_per_word), 0),
+      l2(divide_round_up(block_count, blocks_per_l2_region * bits_per_word), 0) {
+  const auto full_words = block_count / bits_per_word;
+  std::fill_n(l0.begin(), full_words, all_free_word);
+
+  const auto tail_bits = block_count % bits_per_word;
+  if (tail_bits != 0) {
+    // The remaining bits describe no real blocks and must stay unavailable.
+    // (1 << k) - 1 sets exactly the low k bits. For k = 6:
+    //   1 << 6 = 0b1000000, minus 1 = 0b0111111 = 0x3f -> blocks 0..5 of this word free.
+    l0[full_words] = (std::uint64_t{1} << tail_bits) - 1;
+  }
+
+  rebuild_summaries();
+
+  metadata_bytes = sizeof(Allocator) + sizeof(Impl) +
+                   (l0.capacity() + l1.capacity() + l2.capacity()) * sizeof(std::uint64_t);
+}
+
+void Allocator::Impl::refresh_l1(std::size_t group_index) {
+  const auto first_word = group_index * l0_words_per_l1_group;
+  const auto end_word = std::min(first_word + l0_words_per_l1_group, l0.size());
+  bool has_free = false;
+  bool entirely_free = end_word - first_word == l0_words_per_l1_group;
+  // A whole word compares at once: != 0 means at least one of its 64 blocks is free,
+  // == all_free_word means all 64 are free. No per-bit loop is needed.
+  for (auto word = first_word; word < end_word; ++word) {
+    has_free = has_free || l0[word] != 0;
+    entirely_free = entirely_free && l0[word] == all_free_word;
+  }
+
+  auto state = L1State::partial;
+  if (!has_free) {
+    state = L1State::unavailable;
+  } else if (entirely_free) {
+    state = L1State::free;
+  }
+  // Overwrite only this group's 2 bits; the other 31 entries in the word stay intact.
+  // With shift = 2 (8-bit view):
+  //   mask           = 0b0000'1100   which bits we own
+  //   word & ~mask   = clears bits 2..3, keeps the rest
+  //   state << shift = 0b11 -> 0b0000'1100, written into the cleared slot by |
+  const auto [word_index, shift] = l1_position(group_index);
+  const auto mask = std::uint64_t{0b11} << shift;
+  l1[word_index] = (l1[word_index] & ~mask) | (static_cast<std::uint64_t>(state) << shift);
+}
+
+void Allocator::Impl::refresh_l2(std::size_t region_index) {
+  const auto first_word = region_index * l1_words_per_l2_region;
+  const auto end_word = std::min(first_word + l1_words_per_l2_region, l1.size());
+  // An L1 word is nonzero iff some entry is not 00 (unavailable), i.e. has a free block.
+  bool has_free = false;
+  for (auto word = first_word; word < end_word && !has_free; ++word) {
+    has_free = l1[word] != 0;
+  }
+
+  // Single-bit set/clear: |= mask turns the bit on, &= ~mask turns it off,
+  // and every other bit is unchanged either way.
+  const auto word_index = region_index / bits_per_word;
+  const auto mask = std::uint64_t{1} << (region_index % bits_per_word);
+  if (has_free) {
+    l2[word_index] |= mask;
+  } else {
+    l2[word_index] &= ~mask;
+  }
+}
+
+// Bottom-up: L1 is computed from L0, so all touched L1 entries come before any L2 bit.
+// A range of at most 1024 blocks touches at most 3 groups and 2 regions.
+void Allocator::Impl::refresh_summaries(std::uint64_t first_block, std::uint64_t count) {
+  const auto last_block = first_block + count - 1;
+  for (auto group = first_block / blocks_per_l1_group; group <= last_block / blocks_per_l1_group;
+       ++group) {
+    refresh_l1(group);
+  }
+  for (auto region = first_block / blocks_per_l2_region;
+       region <= last_block / blocks_per_l2_region; ++region) {
+    refresh_l2(region);
+  }
+}
+
+void Allocator::Impl::rebuild_summaries() { refresh_summaries(0, block_count); }
+
+namespace {
+
+// Bits [first_bit, first_bit + count) of one word. Requires 1 <= count <= 64 - first_bit.
+// Example: first_bit = 2, count = 3 -> (1 << 3) - 1 = 0b111, << 2 = 0b0001'1100.
+constexpr std::uint64_t word_mask(std::uint64_t first_bit, std::uint64_t count) {
+  // 1 << 64 is undefined behavior in C++, so a full word is spelled out.
+  const auto low_bits = count == 64 ? all_free_word : (std::uint64_t{1} << count) - 1;
+  return low_bits << first_bit;
+}
+
+// Splits blocks [first_block, +count) into one (L0 word index, mask) pair per word.
+// Only the first and last words can be partial; e.g. blocks [60, 70) become
+// (word 0, bits 60..63) and then (word 1, bits 0..5).
+template <typename Visit>
+void for_each_l0_segment(std::uint64_t first_block, std::uint64_t count, Visit visit) {
+  constexpr std::uint64_t word_bits = std::numeric_limits<std::uint64_t>::digits;  // 64
+  const auto end_block = first_block + count;
+  for (auto block = first_block; block < end_block;) {
+    const auto bit = block % word_bits;
+    const auto take = std::min(word_bits - bit, end_block - block);
+    visit(block / word_bits, word_mask(bit, take));
+    block += take;
+  }
+}
+
+}  // namespace
+
+bool Allocator::Impl::is_used(std::uint64_t first_block, std::uint64_t count) const {
+  bool used = true;
+  for_each_l0_segment(first_block, count, [&](std::uint64_t word, std::uint64_t mask) {
+    used = used && (l0[word] & mask) == 0;  // every selected bit is 0: all used
+  });
+  return used;
+}
+
+void Allocator::Impl::mark_used(std::uint64_t first_block, std::uint64_t count) {
+  for_each_l0_segment(first_block, count, [&](std::uint64_t word, std::uint64_t mask) {
+    l0[word] &= ~mask;  // clear just these bits
+  });
+  refresh_summaries(first_block, count);
+}
+
+void Allocator::Impl::mark_free(std::uint64_t first_block, std::uint64_t count) {
+  for_each_l0_segment(first_block, count, [&](std::uint64_t word, std::uint64_t mask) {
+    l0[word] |= mask;  // set just these bits
+  });
+  refresh_summaries(first_block, count);
+}
+
+namespace {
+
+// The free run that ends at the current scan position. It survives word,
+// L1-group, and L2-region boundaries; only a non-free block breaks it.
+class FreeRun {
+ public:
+  explicit FreeRun(std::uint64_t needed_blocks) : needed_blocks_(needed_blocks) {}
+
+  // Appends count free blocks beginning at first; true once the run is long enough.
+  bool extend(std::uint64_t first, std::uint64_t count) {
+    if (length_ == 0) {
+      start_ = first;
+    }
+    length_ += count;
+    return length_ >= needed_blocks_;
+  }
+  void reset() { length_ = 0; }
+  [[nodiscard]] std::uint64_t start() const { return start_; }
+
+ private:
+  std::uint64_t needed_blocks_;
+  std::uint64_t start_ = 0;
+  std::uint64_t length_ = 0;
+};
+
+// Walks one L0 word from bit 0 (lowest address) upward, one same-value run at a time.
+// Bits shifted in from above are zero, so a run never reads past bit 63.
+//
+// Example (8-bit view), word = 0b1110'0011, needed = 3:
+//   bit 0: rest = 1110'0011, low bit 1, countr_one = 2 -> extend(0, 2), length 2
+//   bit 2: rest =   11'1000, low bit 0, countr_zero = 3 -> reset, skip to bit 5
+//   bit 5: rest =       111, low bit 1, countr_one = 3 -> extend(5, 3), length 3: found at 5
+bool scan_l0_word(std::uint64_t word, std::uint64_t first_block, FreeRun& run) {
+  int bit = 0;
+  while (bit < 64) {
+    // Slide the unread part down so the current block sits at bit 0.
+    const auto rest = word >> bit;
+    // & 1 keeps only bit 0: is the current block free?
+    if ((rest & 1) == 0) {
+      run.reset();
+      // countr_zero: number of consecutive 0 bits from bit 0 = used blocks to skip.
+      bit += std::countr_zero(rest);  // 64 when rest == 0: ends the loop
+      continue;
+    }
+    // countr_one: number of consecutive 1 bits from bit 0 = free blocks in this run.
+    const auto ones = std::countr_one(rest);
+    if (run.extend(first_block + static_cast<std::uint64_t>(bit), ones)) {
+      return true;
+    }
+    bit += ones;
+  }
+  return false;
+}
+
+}  // namespace
+
+std::optional<std::uint64_t> Allocator::Impl::find_first_fit(std::uint64_t needed_blocks) const {
+  FreeRun run(needed_blocks);
+  const std::size_t group_count = divide_round_up(block_count, blocks_per_l1_group);
+  const std::size_t region_count = divide_round_up(block_count, blocks_per_l2_region);
+
+  for (std::size_t region = 0; region < region_count; ++region) {
+    // Read one bit: shift region's bit down to bit 0, then & 1 discards the others.
+    if (((l2[region / bits_per_word] >> (region % bits_per_word)) & 1) == 0) {
+      run.reset();  // Nothing free anywhere in this 512 MiB region.
+      continue;
+    }
+    const auto first_group = region * l1_groups_per_l2_region;
+    const auto end_group = std::min(first_group + l1_groups_per_l2_region, group_count);
+    for (auto group = first_group; group < end_group; ++group) {
+      const auto [word_index, shift] = l1_position(group);
+      // Read two bits: shift this group's entry down to bits 0..1, & 0b11 keeps just them.
+      const auto state = static_cast<L1State>((l1[word_index] >> shift) & 0b11);
+      const auto group_first_block = group * blocks_per_l1_group;
+      if (state == L1State::free) {
+        if (run.extend(group_first_block, blocks_per_l1_group)) {
+          return run.start();
+        }
+      } else if (state == L1State::partial) {
+        // Partial says nothing about run lengths, so inspect its L0 words.
+        const auto first_word = group * l0_words_per_l1_group;
+        const auto end_word = std::min(first_word + l0_words_per_l1_group, l0.size());
+        for (auto word = first_word; word < end_word; ++word) {
+          if (scan_l0_word(l0[word], word * bits_per_word, run)) {
+            return run.start();
+          }
+        }
+      } else {
+        run.reset();  // unavailable: every block in the group is used.
+      }
+    }
+  }
+  return std::nullopt;
+}
+
+Allocator::Allocator(std::uint64_t capacity_bytes)
+    : impl_(std::make_unique<Impl>(capacity_bytes)) {}
+
+Allocator::~Allocator() = default;
+
+std::expected<Extent, AllocationError> Allocator::allocate(std::uint64_t size_bytes) {
+  // Validated before locking: invalid input never touches shared state.
+  if (size_bytes == 0 || size_bytes % block_size_bytes != 0 || size_bytes > max_request_bytes) {
+    return std::unexpected(AllocationError::invalid_size);
+  }
+  const auto needed_blocks = size_bytes / block_size_bytes;
+
+  // One lock covers search and commit, so no other call can take the range in between.
+  std::lock_guard lock(impl_->mutex);
+  // Search is read-only: on failure, nothing has been changed.
+  const auto first_block = impl_->find_first_fit(needed_blocks);
+  if (!first_block) {
+    return std::unexpected(AllocationError::no_contiguous_space);
+  }
+  impl_->mark_used(*first_block, needed_blocks);
+  ++impl_->successful_allocations;
+  impl_->total_allocated_bytes += size_bytes;
+  return Extent{.offset_bytes = *first_block * block_size_bytes, .size_bytes = size_bytes};
+}
+
+std::expected<void, ReleaseError> Allocator::release(Extent extent) {
+  // Geometry is validated before locking: block_count never changes after construction.
+  const auto capacity_bytes = impl_->block_count * block_size_bytes;
+  const auto [offset, size] = extent;
+  if (size == 0 || size % block_size_bytes != 0 || size > max_request_bytes ||
+      offset % block_size_bytes != 0 || offset >= capacity_bytes ||
+      // Subtraction form: offset < capacity here, so it never wraps, and unlike
+      // offset + size it stays overflow-free even if the checks above are reordered.
+      size > capacity_bytes - offset) {
+    return std::unexpected(ReleaseError::invalid_extent);
+  }
+  const auto first_block = offset / block_size_bytes;
+  const auto count = size / block_size_bytes;
+
+  std::lock_guard lock(impl_->mutex);
+  // A free block inside means a double release or a range never allocated.
+  // Checked over the whole range before changing anything.
+  if (!impl_->is_used(first_block, count)) {
+    return std::unexpected(ReleaseError::invalid_extent);
+  }
+  impl_->mark_free(first_block, count);
+  ++impl_->successful_releases;
+  impl_->total_released_bytes += size;
+  return {};
+}
+
+Snapshot Allocator::snapshot() const {
+  std::lock_guard lock(impl_->mutex);
+  return Snapshot{
+      .capacity_bytes = impl_->block_count * block_size_bytes,
+      .used_bytes = impl_->total_allocated_bytes - impl_->total_released_bytes,
+      .live_allocations = impl_->successful_allocations - impl_->successful_releases,
+      .successful_allocations = impl_->successful_allocations,
+      .successful_releases = impl_->successful_releases,
+      .total_allocated_bytes = impl_->total_allocated_bytes,
+      .total_released_bytes = impl_->total_released_bytes,
+      .metadata_bytes = impl_->metadata_bytes,
+      .peak_metadata_bytes = impl_->metadata_bytes,
+  };
+}
+
+}  // namespace disk_space

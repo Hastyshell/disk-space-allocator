@@ -1,0 +1,50 @@
+cmake_minimum_required(VERSION 3.25)
+project(disk_space_allocator VERSION 0.1.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+find_package(Threads REQUIRED)
+
+add_library(disk_space_allocator STATIC src/allocator.cpp)
+add_library(disk_space::allocator ALIAS disk_space_allocator)
+target_compile_features(disk_space_allocator PUBLIC cxx_std_23)
+target_include_directories(disk_space_allocator PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/include"
+)
+target_link_libraries(disk_space_allocator PRIVATE Threads::Threads)
+
+# Compile the public header with the selected C++23 compiler/standard library.
+# This checks declarations only and does not claim runtime functionality.
+file(GENERATE
+  OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/interface_check.cpp"
+  CONTENT "#include <disk_space/allocator.hpp>\n"
+)
+add_library(interface_check OBJECT "${CMAKE_CURRENT_BINARY_DIR}/interface_check.cpp")
+target_link_libraries(interface_check PRIVATE disk_space::allocator)
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+  target_compile_options(disk_space_allocator PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  target_compile_options(interface_check PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_custom_target(check-interface DEPENDS interface_check)
+
+include(CTest)
+if(BUILD_TESTING)
+  # White-box tests may include src/ for the test-only layout accessor.
+  function(add_allocator_test name)
+    add_executable(${name}_test tests/${name}_test.cpp)
+    target_link_libraries(${name}_test PRIVATE disk_space::allocator)
+    target_include_directories(${name}_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+      target_compile_options(${name}_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    endif()
+    add_test(NAME ${name} COMMAND ${name}_test)
+  endfunction()
+
+  add_allocator_test(allocator_initialization)
+  add_allocator_test(allocator_search)
+  add_allocator_test(allocator_allocate)
+  add_allocator_test(allocator_release)
+endif()
