@@ -63,6 +63,11 @@ struct AllocatorTestAccess {
     return allocator.impl_->next_group_with_class(size_class, from_group);
   }
 
+  static std::optional<std::uint64_t> find_good_fit(const Allocator& allocator,
+                                                    std::uint64_t needed_blocks) {
+    return allocator.impl_->find_good_fit(needed_blocks);
+  }
+
   static std::optional<std::uint64_t> find_first_fit(const Allocator& allocator,
                                                      std::uint64_t needed_blocks) {
     return allocator.impl_->find_first_fit(needed_blocks);
