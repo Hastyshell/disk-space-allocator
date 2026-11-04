@@ -1,0 +1,104 @@
+# AGENTS.md
+
+Guidance for coding agents working in this repository. Keep this file short and
+stable: commands, file roles, terms, invariants, and working agreements. Do not
+record progress here; progress lives in `README.md` ("This checkpoint …") and
+`git log`.
+
+## Project
+
+A C++23 library that allocates contiguous extents from the address range
+`[0, 1 TiB)` in 4 KiB blocks (requests 4 KiB to 4 MiB), plus a workload runner
+that measures utilization at the first failed allocation, cumulative allocated
+bytes, and memory. Addresses only: no disk I/O, no persistence. `README.md` is
+the authoritative public contract; read it before changing behavior.
+
+## Commands
+
+All tools come from the flake; run everything inside `nix develop`.
+
+```sh
+nix develop -c cmake --preset debug
+nix develop -c cmake --build --preset debug
+nix develop -c ctest --test-dir build/debug --output-on-failure
+
+# UBSan (must pass)
+nix develop -c cmake -S . -B build/ubsan -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+  "-DCMAKE_CXX_FLAGS=-fsanitize=undefined -fno-sanitize-recover=all"
+nix develop -c cmake --build build/ubsan
+nix develop -c ctest --test-dir build/ubsan --output-on-failure
+
+# Formatting (must report nothing)
+nix develop -c clang-format --dry-run src/*.cpp src/*.hpp tests/*.cpp tests/*.hpp
+```
+
+Check the build's exit status separately from the test run. Piping build output
+through `grep` has hidden a failed build before, so ctest ran a stale binary.
+
+## Layout
+
+| Path | Role |
+| --- | --- |
+| `include/disk_space/allocator.hpp` | Public API: `Allocator`, `Extent`, errors, `Snapshot`. PImpl. |
+| `src/allocator_impl.hpp` | Private `Allocator::Impl`: layout constants, L0/L1/L2 arrays, counters, mutex. |
+| `src/allocator.cpp` | Initialization, summary refresh, first-fit search, range helpers, public operations. |
+| `tests/allocator_test_access.hpp` | Test-only friend accessor (read layout, replace L0). Never used by the library. |
+| `tests/allocator_<unit>_test.cpp` | One executable per unit; register with `add_allocator_test(<unit>)` in `CMakeLists.txt`. |
+
+## Glossary
+
+- **Block**: 4 KiB, the allocation unit. Default capacity is 2^28 blocks.
+- **Extent**: `{offset_bytes, size_bytes}`, a half-open contiguous byte range.
+- **L0**: one bit per block, packed into `uint64_t` words. Bit 0 is the lowest address.
+- **Group**: 512 blocks (8 L0 words). **L1** holds 2 bits per group:
+  `00` unavailable, `01` partial, `11` free.
+- **Region**: 256 groups = 131072 blocks = 512 MiB. **L2** holds 1 bit per region:
+  any free block below.
+- **Run**: maximal stretch of consecutive free blocks. It may cross word, group,
+  and region boundaries.
+- **First fit**: the lowest block index that starts a run of the requested length.
+- **Full**: an allocation of valid size returned `no_contiguous_space`.
+- **Utilization**: used bytes divided by capacity at that moment.
+
+## Invariants
+
+- L0 bit 1 means free. Bits beyond capacity stay 0 forever.
+- Every L0 change refreshes the touched L1 entries, then the touched L2 bits
+  (bottom-up), under the same lock. Use `refresh_summaries(first, count)`; at most
+  3 groups and 2 regions per extent.
+- Search (`find_first_fit`) is read-only. Allocation and release check the whole
+  request before changing anything, so a failure leaves all state unchanged.
+- Validate input before taking the lock; inside, trust it.
+- Range work goes through `for_each_l0_segment` and `word_mask`. Do not add another
+  word-splitting loop.
+- `1 << 64` is undefined behavior: `word_mask` spells out the full-word case.
+- Bounds checks use `size > capacity - offset`, never `offset + size`.
+- On macOS `std::size_t` and `std::uint64_t` are distinct types. Give `std::min`
+  and `std::max` an explicit template argument or matching operand types.
+- One mutex guards all shared state. Change the concurrency design only after a
+  benchmark shows the need (sharding is the planned direction). Measure utilization
+  single-threaded.
+
+## Working agreements
+
+- The owner is learning this domain. Reply in Chinese. Explain the design of a unit
+  before writing it, deliver one small verified unit at a time, then stop for review.
+- Follow `~/.codex/skills/ub-mode/SKILL.md`. In particular:
+  - TDD: write the test, watch it fail for the expected reason (a stub, not a compile
+    error), then implement.
+  - Pair targeted boundary cases with a randomized comparison against a brute-force
+    model, using a fixed seed that is printed on failure.
+  - Mutation check: break each decision by hand and confirm a test fails. Judge a
+    mutant by its exit status, because a crash prints no `FAIL` line. Explain any
+    equivalent mutant instead of deleting the check.
+- Do not modify the sibling project `~/Projects/alcida`.
+- Commit small, ordered units using Conventional Commits: `type(scope): summary`
+  with type `feat`, `fix`, `test`, `refactor`, `perf`, `docs`, `build`, or `chore`.
+  The body states why, what changed, and how it was verified.
+
+## Known issues
+
+- ASan hangs during runtime initialization on this toolchain; ASan results do not
+  count until that is fixed. TSan is not set up yet.
+- First fit always scans from block 0, so search may slow down near full. Measure
+  before adding a next-fit cursor.
