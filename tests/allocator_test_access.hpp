@@ -31,6 +31,37 @@ struct AllocatorTestAccess {
   static auto group_classes(const Allocator& allocator, std::size_t group) {
     return allocator.impl_->group_classes(group);
   }
+  static std::size_t group_count(const Allocator& allocator) {
+    return allocator.impl_->group_count;
+  }
+  static bool group_has_class(const Allocator& allocator, std::size_t size_class,
+                              std::size_t group) {
+    const auto& impl = *allocator.impl_;
+    return (impl.class_groups[size_class * impl.class_words + group / 64] >> (group % 64)) & 1;
+  }
+  static bool summary_bit(const Allocator& allocator, std::size_t size_class,
+                          std::size_t word_index) {
+    const auto& impl = *allocator.impl_;
+    return (impl.class_summary[size_class * impl.summary_words + word_index / 64] >>
+            (word_index % 64)) &
+           1;
+  }
+  static std::uint64_t class_word(const Allocator& allocator, std::size_t size_class,
+                                  std::size_t word_index) {
+    const auto& impl = *allocator.impl_;
+    return impl.class_groups[size_class * impl.class_words + word_index];
+  }
+  static std::size_t class_words(const Allocator& allocator) {
+    return allocator.impl_->class_words;
+  }
+  static std::uint64_t class_group_count(const Allocator& allocator, std::size_t size_class) {
+    return allocator.impl_->class_group_count[size_class];
+  }
+  static std::optional<std::size_t> next_group_with_class(const Allocator& allocator,
+                                                          std::size_t size_class,
+                                                          std::size_t from_group) {
+    return allocator.impl_->next_group_with_class(size_class, from_group);
+  }
 
   static std::optional<std::uint64_t> find_first_fit(const Allocator& allocator,
                                                      std::uint64_t needed_blocks) {

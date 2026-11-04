@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <bitset>
 #include <cstddef>
@@ -97,10 +98,27 @@ struct Allocator::Impl {
   template <typename Sink>
   bool walk_free_space(Sink& sink) const;
 
-  // Classes of the free runs that start in this group (a run belongs only to the
-  // group of its first block). Run lengths are measured up to 1024 blocks, so a run
-  // may be followed into later groups. Caller holds mutex after construction.
+  // Calls visit(start_block) for each free run that starts in this group, in
+  // ascending order, until visit returns true. A run belongs only to the group of
+  // its first block. Defined in allocator.cpp.
+  template <typename Visit>
+  void for_each_run_start(std::size_t group, Visit visit) const;
+
+  // Classes of the free runs that start in this group. Run lengths are measured up
+  // to 1024 blocks, so a run may be followed into later groups.
   [[nodiscard]] ClassSet group_classes(std::size_t group) const;
+
+  // Size-class index maintenance. refresh_summaries calls refresh_classes, so every
+  // L0 change updates the index under the same lock.
+  // A change to blocks [first, first + count) can only alter runs that start in
+  // [first - 1023, first + count]: a run starting further left that reaches `first`
+  // is at least 1024 blocks long before and after, so its class (111) is unchanged.
+  void refresh_classes(std::uint64_t first_block, std::uint64_t count);
+  void refresh_group_classes(std::size_t group);
+  void set_group_class(std::size_t size_class, std::size_t group, bool present);
+  // Lowest group >= from_group holding a run start of this class, if any.
+  [[nodiscard]] std::optional<std::size_t> next_group_with_class(std::size_t size_class,
+                                                                 std::size_t from_group) const;
 
   // Consecutive free blocks starting at first_block, counting at most cap.
   [[nodiscard]] std::uint64_t free_run_length(std::uint64_t first_block, std::uint64_t cap) const;
@@ -114,6 +132,18 @@ struct Allocator::Impl {
   std::vector<std::uint64_t> l0;
   std::vector<std::uint64_t> l1;
   std::vector<std::uint64_t> l2;
+
+  // ---- Size-class index: which groups hold a free-run start of each class ----
+  // class_groups[c * class_words + w], bit b: a class-c run starts in group 64w + b.
+  // class_summary[c * summary_words + s], bit b: class_groups word 64s + b of class c
+  // is nonzero, so the lowest such group is found without scanning empty words.
+  // class_group_count[c]: groups whose class-c bit is set (zero means class empty).
+  const std::size_t group_count;
+  const std::size_t class_words;
+  const std::size_t summary_words;
+  std::vector<std::uint64_t> class_groups;
+  std::vector<std::uint64_t> class_summary;
+  std::array<std::uint64_t, size_class_count> class_group_count{};
 
   std::uint64_t successful_allocations = 0;
   std::uint64_t successful_releases = 0;
