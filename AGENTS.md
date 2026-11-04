@@ -29,7 +29,7 @@ nix develop -c cmake --build build/ubsan
 nix develop -c ctest --test-dir build/ubsan --output-on-failure
 
 # Formatting (must report nothing)
-nix develop -c clang-format --dry-run src/* tools/* tests/*
+nix develop -c clang-format --dry-run src/* tools/* tests/* experiments/*
 ```
 
 Check the build's exit status separately from the test run. Piping build output
@@ -45,6 +45,7 @@ binary of whatever was built last.
 | `src/allocator_impl.hpp` | Private `Allocator::Impl`: layout constants, L0/L1/L2 arrays, counters, mutex. |
 | `src/allocator.cpp` | Initialization, summary refresh, free-space walk (first fit, largest run), range helpers, public operations. |
 | `tools/workload.{hpp,cpp}` | Workload core: scenarios, live records, `run_until_full`. Public allocator API only. |
+| `experiments/` | Policy simulator (`ExtentSim`: first/next/best fit over an extent map) and `policy_compare`. Not part of the library. |
 | `tests/allocator_test_access.hpp` | Test-only friend accessor (read layout, replace L0). Never used by the library. |
 | `tests/<unit>_test.cpp` | One executable per unit; register with `add_allocator_test(<unit>)` in `CMakeLists.txt`. |
 
