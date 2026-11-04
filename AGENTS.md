@@ -28,6 +28,13 @@ nix develop -c cmake -S . -B build/ubsan -G Ninja -DCMAKE_BUILD_TYPE=Debug \
 nix develop -c cmake --build build/ubsan
 nix develop -c ctest --test-dir build/ubsan --output-on-failure
 
+# Measurements (release build; one scenario per process for peak RSS)
+nix develop -c cmake --preset release
+nix develop -c cmake --build --preset release
+./build/release/workload_runner --scenario all --capacity-gib 1024   # ~5.5 min
+./build/release/policy_compare --capacity-gib 4 --seeds 5
+./build/release/thread_scaling
+
 # Formatting (must report nothing)
 nix develop -c clang-format --dry-run src/* tools/* tests/* experiments/*
 ```
