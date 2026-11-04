@@ -3,8 +3,8 @@
 C++23 learning project for the JuiceData contiguous disk-space allocation
 exercise. This checkpoint implements allocator construction, hierarchical
 bitmap initialization, destruction, consistent accounting snapshots,
-first-fit allocation, and release. Largest-free-extent search, concurrent
-tests, and the workload runner are not implemented yet.
+first-fit allocation, release, and the exact largest-free-extent diagnostic.
+Concurrent tests and the workload runner are not implemented yet.
 
 ## Development environment
 
@@ -56,9 +56,7 @@ disabled so that outstanding extents have one stable owning instance.
 The private implementation keeps bitmap layout, indexing, and synchronization
 out of the public contract.
 
-At this checkpoint, every operation except `largest_free_extent_bytes()` has a
-definition. Calling it will fail to link until it is implemented; it does not
-contain a placeholder response.
+At this checkpoint, every declared operation has a definition.
 
 ## Initialization layout
 

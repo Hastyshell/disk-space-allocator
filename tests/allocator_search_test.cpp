@@ -64,6 +64,17 @@ std::vector<std::optional<std::uint64_t>> oracle(const std::vector<bool>& free_b
   return answer;
 }
 
+// Brute force: the length of the longest run of free blocks, uncapped.
+std::uint64_t longest_run(const std::vector<bool>& free_blocks) {
+  std::uint64_t longest = 0;
+  std::uint64_t length = 0;
+  for (const bool free : free_blocks) {
+    length = free ? length + 1 : 0;
+    longest = std::max(longest, length);
+  }
+  return longest;
+}
+
 // Allocator is deliberately immovable, so the caller constructs it.
 void set_free_ranges(disk_space::Allocator& allocator, std::uint64_t blocks,
                      const std::vector<Range>& free_ranges) {
@@ -129,6 +140,10 @@ void check_random_patterns() {
     disk_space::Allocator allocator(blocks * disk_space::block_size_bytes);
     Access::set_l0(allocator, pack_l0(free_blocks));
     const auto expected = oracle(free_blocks);
+    const auto longest = longest_run(free_blocks) * disk_space::block_size_bytes;
+    require(allocator.largest_free_extent_bytes() == longest,
+            "seed " + std::to_string(seed) + " pattern " + std::to_string(pattern) +
+                ": largest free extent expected " + std::to_string(longest));
     for (std::uint64_t n = 1; n <= max_request_blocks; ++n) {
       const auto actual = Access::find_first_fit(allocator, n);
       require(actual == expected[n], "seed " + std::to_string(seed) + " pattern " +
@@ -137,6 +152,45 @@ void check_random_patterns() {
                                          describe(actual));
     }
   }
+}
+
+struct LargestCase {
+  const char* name;
+  std::uint64_t blocks;
+  std::vector<Range> free_ranges;
+  std::uint64_t expected_blocks;
+};
+
+void check_largest_free_extent() {
+  constexpr auto region = blocks_per_l2_region;
+  const std::vector<LargestCase> cases{
+      {"entirely used", 4096, {}, 0},
+      {"later run is longer", 4096, {{0, 10}, {100, 300}}, 200},
+      {"used L1 group splits runs", 4096, {{0, 512}, {1024, 1536}}, 512},
+      {"run crosses L2 region, longer than 4 MiB",
+       2 * region,
+       {{region - 2000, region + 3000}},
+       5000},
+      {"run ends at capacity", 4096 + 70, {{4000, 4096 + 70}}, 166},
+  };
+  for (const auto& test_case : cases) {
+    disk_space::Allocator allocator(test_case.blocks * disk_space::block_size_bytes);
+    set_free_ranges(allocator, test_case.blocks, test_case.free_ranges);
+    const auto actual = allocator.largest_free_extent_bytes();
+    const auto expected = test_case.expected_blocks * disk_space::block_size_bytes;
+    require(actual == expected, std::string(test_case.name) + ": expected " +
+                                    std::to_string(expected) + ", got " + std::to_string(actual));
+  }
+
+  // Public path only: a fresh 1 TiB allocator reports all of it, not a 4 MiB cap.
+  disk_space::Allocator full_size;
+  require(full_size.largest_free_extent_bytes() == disk_space::default_capacity_bytes,
+          "fresh 1 TiB allocator: largest free extent is not 1 TiB");
+  // After one allocation at block 0, the rest is still one run.
+  disk_space::Allocator small(16 * 1024 * 1024);
+  require(small.allocate(disk_space::block_size_bytes).has_value(), "allocation failed");
+  require(small.largest_free_extent_bytes() == 16 * 1024 * 1024 - disk_space::block_size_bytes,
+          "largest free extent after one allocation is wrong");
 }
 
 }  // namespace
@@ -190,6 +244,14 @@ int main() {
     std::cout << "PASS: entirely free 1 TiB\n";
   } catch (const std::exception& error) {
     std::cerr << "FAIL: entirely free 1 TiB: " << error.what() << '\n';
+    return 1;
+  }
+
+  try {
+    check_largest_free_extent();
+    std::cout << "PASS: largest free extent\n";
+  } catch (const std::exception& error) {
+    std::cerr << "FAIL: largest free extent: " << error.what() << '\n';
     return 1;
   }
 

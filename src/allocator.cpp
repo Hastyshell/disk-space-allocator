@@ -274,6 +274,33 @@ std::optional<std::uint64_t> Allocator::Impl::find_first_fit(std::uint64_t neede
   return std::nullopt;
 }
 
+namespace {
+
+// Sink for walk_free_space: remembers the longest run seen; never stops the walk.
+class LongestRun {
+ public:
+  bool extend(std::uint64_t, std::uint64_t count) {
+    length_ += count;
+    longest_ = std::max(longest_, length_);
+    return false;  // must see the whole address range
+  }
+  void reset() { length_ = 0; }
+  [[nodiscard]] std::uint64_t longest() const { return longest_; }
+
+ private:
+  std::uint64_t length_ = 0;
+  std::uint64_t longest_ = 0;
+};
+
+}  // namespace
+
+std::uint64_t Allocator::largest_free_extent_bytes() const {
+  std::lock_guard lock(impl_->mutex);
+  LongestRun run;
+  impl_->walk_free_space(run);
+  return run.longest() * block_size_bytes;
+}
+
 Allocator::Allocator(std::uint64_t capacity_bytes)
     : impl_(std::make_unique<Impl>(capacity_bytes)) {}
 
