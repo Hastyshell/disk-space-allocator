@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -106,6 +107,39 @@ void full_means_every_shard_fails() {
   require(allocator.release(ones[1]).has_value(), "release a 1-block extent");
   require(allocator.largest_free_extent_bytes() == 4 * block_size_bytes, "largest should be 4");
   require(allocator.allocate(4 * block_size_bytes).has_value(), "4 blocks now fit");
+}
+
+// Two 8-block shards filled with 1-block extents, then holes opened: a 5-block hole
+// in one shard and a 3-block hole in the other. Good fit across shards puts a 3-block
+// request in the 3-block hole and a 5-block request in the 5-block hole, whichever
+// shard is the caller's home. Both mirror layouts are checked, so a home-first
+// choice fails one of them.
+void shard_choice_follows_size_class() {
+  for (const bool five_in_shard_zero : {true, false}) {
+    ShardedAllocator allocator(16 * block_size_bytes, 2);
+    std::vector<Extent> blocks;
+    for (int i = 0; i < 16; ++i) {
+      const auto e = allocator.allocate(block_size_bytes);
+      require(e.has_value(), "setup: fill failed");
+      blocks.push_back(*e);
+    }
+    std::sort(blocks.begin(), blocks.end(),
+              [](Extent a, Extent b) { return a.offset_bytes < b.offset_bytes; });
+    const std::uint64_t five_base = five_in_shard_zero ? 0 : 8;
+    const std::uint64_t three_base = five_in_shard_zero ? 8 : 0;
+    for (std::uint64_t b = 1; b < 6; ++b) {
+      require(allocator.release(blocks[five_base + b]).has_value(), "open 5-block hole");
+    }
+    for (std::uint64_t b = 2; b < 5; ++b) {
+      require(allocator.release(blocks[three_base + b]).has_value(), "open 3-block hole");
+    }
+    const auto three = allocator.allocate(3 * block_size_bytes);
+    require(three && three->offset_bytes == (three_base + 2) * block_size_bytes,
+            "3 blocks should take the exact 3-block hole");
+    const auto five = allocator.allocate(5 * block_size_bytes);
+    require(five && five->offset_bytes == (five_base + 1) * block_size_bytes,
+            "5 blocks should take the 5-block hole");
+  }
 }
 
 void invalid_input_is_rejected() {
@@ -239,6 +273,7 @@ int main() {
       {"construction is validated", construction_is_validated},
       {"extents stay inside shards", extents_stay_inside_shards},
       {"full means every shard fails", full_means_every_shard_fails},
+      {"shard choice follows size class", shard_choice_follows_size_class},
       {"invalid input is rejected", invalid_input_is_rejected},
       {"one shard equals allocator", one_shard_equals_allocator},
       {"sharded runs fill genuinely", sharded_runs_fill_genuinely},

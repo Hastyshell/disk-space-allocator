@@ -130,6 +130,9 @@ struct Allocator::Impl {
   // Read-only; caller holds mutex.
   [[nodiscard]] std::optional<std::uint64_t> find_good_fit(std::uint64_t needed_blocks) const;
 
+  // Marks a found run used and counts the allocation. Caller holds mutex.
+  Extent commit_allocation(std::uint64_t first_block, std::uint64_t needed_blocks);
+
   const std::uint64_t block_count;
   mutable std::mutex mutex;
   std::vector<std::uint64_t> l0;

@@ -438,6 +438,14 @@ Allocator::Allocator(std::uint64_t capacity_bytes)
 
 Allocator::~Allocator() = default;
 
+Extent Allocator::Impl::commit_allocation(std::uint64_t first_block, std::uint64_t needed_blocks) {
+  mark_used(first_block, needed_blocks);
+  ++successful_allocations;
+  total_allocated_bytes += needed_blocks * block_size_bytes;
+  return Extent{.offset_bytes = first_block * block_size_bytes,
+                .size_bytes = needed_blocks * block_size_bytes};
+}
+
 std::expected<Extent, AllocationError> Allocator::allocate(std::uint64_t size_bytes) {
   // Validated before locking: invalid input never touches shared state.
   if (size_bytes == 0 || size_bytes % block_size_bytes != 0 || size_bytes > max_request_bytes) {
@@ -452,10 +460,32 @@ std::expected<Extent, AllocationError> Allocator::allocate(std::uint64_t size_by
   if (!first_block) {
     return std::unexpected(AllocationError::no_contiguous_space);
   }
-  impl_->mark_used(*first_block, needed_blocks);
-  ++impl_->successful_allocations;
-  impl_->total_allocated_bytes += size_bytes;
-  return Extent{.offset_bytes = *first_block * block_size_bytes, .size_bytes = size_bytes};
+  return impl_->commit_allocation(*first_block, needed_blocks);
+}
+
+std::size_t Allocator::request_class(std::uint64_t size_bytes) {
+  return Impl::size_class(size_bytes / block_size_bytes);
+}
+
+std::optional<std::size_t> Allocator::good_fit_class(std::uint64_t size_bytes) const {
+  std::lock_guard lock(impl_->mutex);
+  const auto first_block = impl_->find_good_fit(size_bytes / block_size_bytes);
+  if (!first_block) {
+    return std::nullopt;
+  }
+  return Impl::size_class(impl_->free_run_length(*first_block, Impl::class_cap_blocks));
+}
+
+std::optional<Extent> Allocator::allocate_if_class_at_most(std::uint64_t size_bytes,
+                                                           std::size_t max_class) {
+  const auto needed_blocks = size_bytes / block_size_bytes;
+  std::lock_guard lock(impl_->mutex);
+  const auto first_block = impl_->find_good_fit(needed_blocks);
+  if (!first_block ||
+      Impl::size_class(impl_->free_run_length(*first_block, Impl::class_cap_blocks)) > max_class) {
+    return std::nullopt;
+  }
+  return impl_->commit_allocation(*first_block, needed_blocks);
 }
 
 std::expected<void, ReleaseError> Allocator::release(Extent extent) {
