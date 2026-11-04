@@ -1,5 +1,8 @@
 #pragma once
 
+#include <algorithm>
+#include <bit>
+#include <bitset>
 #include <cstddef>
 #include <cstdint>
 #include <disk_space/allocator.hpp>
@@ -38,6 +41,36 @@ struct Allocator::Impl {
             (group_index % l1_entries_per_word) * bits_per_l1_entry};
   }
 
+  // ---- Size classes (good fit) ----
+  // A free run's class keeps the top 5 bits of its length, capped at 1024 blocks:
+  // lengths 1..31 get one class each (0..30), each power-of-two range from 32 to
+  // 1023 splits into 16 classes (31..110), and 1024 or more is class 111.
+  static constexpr std::size_t size_class_count = 112;
+  using ClassSet = std::bitset<size_class_count>;
+  static constexpr std::uint64_t class_cap_blocks = 1024;
+
+  static constexpr std::size_t size_class(std::uint64_t length) {
+    length = std::min(length, class_cap_blocks);                          // 1..1024
+    const auto width = static_cast<std::size_t>(std::bit_width(length));  // 1..11
+    if (width <= 5) {
+      return length - 1;  // exact classes for 1..31
+    }
+    // 16 classes per power of two: the 4 bits after the leading 1 pick one.
+    // Example: 45 = 0b101101, width 6 -> sub = 0b0110 = 6 -> class 31 + 0 * 16 + 6 = 37.
+    const auto sub = (length >> (width - 5)) & 0xF;
+    return 31 + (width - 6) * 16 + sub;
+  }
+
+  // Smallest length in a class (the inverse of size_class at class boundaries).
+  static constexpr std::uint64_t class_min(std::size_t size_class) {
+    if (size_class < 31) {
+      return size_class + 1;
+    }
+    const auto octave = (size_class - 31) / 16;  // 0 means lengths 32..63
+    const auto sub = (size_class - 31) % 16;
+    return (16 + sub) << (octave + 1);
+  }
+
   explicit Impl(std::uint64_t capacity_bytes);
 
   // Construction is unpublished. Later callers must hold mutex when updating.
@@ -63,6 +96,14 @@ struct Allocator::Impl {
   // Caller holds mutex after construction. Defined in allocator.cpp.
   template <typename Sink>
   bool walk_free_space(Sink& sink) const;
+
+  // Classes of the free runs that start in this group (a run belongs only to the
+  // group of its first block). Run lengths are measured up to 1024 blocks, so a run
+  // may be followed into later groups. Caller holds mutex after construction.
+  [[nodiscard]] ClassSet group_classes(std::size_t group) const;
+
+  // Consecutive free blocks starting at first_block, counting at most cap.
+  [[nodiscard]] std::uint64_t free_run_length(std::uint64_t first_block, std::uint64_t cap) const;
 
   // Lowest block index starting needed_blocks consecutive free blocks, or none.
   // Read-only: never changes allocation state. Caller holds mutex after construction.

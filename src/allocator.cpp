@@ -170,6 +170,47 @@ void Allocator::Impl::mark_free(std::uint64_t first_block, std::uint64_t count) 
   refresh_summaries(first_block, count);
 }
 
+std::uint64_t Allocator::Impl::free_run_length(std::uint64_t first_block, std::uint64_t cap) const {
+  std::uint64_t length = 0;
+  for (auto block = first_block; length < cap && block < block_count;) {
+    const std::uint64_t bit = block % bits_per_word;
+    // countr_one of the shifted word: free blocks from here to the next used block
+    // or the end of this word (shifted-in high bits are 0).
+    const auto ones = static_cast<std::uint64_t>(std::countr_one(l0[block / bits_per_word] >> bit));
+    length += ones;
+    block += ones;
+    if (bit + ones < bits_per_word) {
+      break;  // stopped at a used block (or a padding bit past capacity)
+    }
+  }
+  return std::min(length, cap);
+}
+
+Allocator::Impl::ClassSet Allocator::Impl::group_classes(std::size_t group) const {
+  // Compile-time checks of the class rule at its boundaries.
+  static_assert(size_class(1) == 0 && size_class(31) == 30);
+  static_assert(size_class(32) == 31 && size_class(1023) == 110);
+  static_assert(size_class(1024) == 111 && size_class(5000) == 111);
+  static_assert(class_min(111) == 1024 && class_min(46) == 62);
+
+  ClassSet classes;
+  const auto first_word = group * l0_words_per_l1_group;
+  const auto end_word = std::min(first_word + l0_words_per_l1_group, l0.size());
+  for (auto word = first_word; word < end_word; ++word) {
+    const auto free = l0[word];
+    // Bit j of `before` says whether block j - 1 is free; bit 0 comes from the
+    // previous word's top bit. A run starts where a block is free and `before` is not.
+    // Example (8-bit view): free = 0111'0110 -> before = 1110'1100 -> starts = 0001'0010.
+    const auto before = (free << 1) | (word == 0 ? 0 : l0[word - 1] >> 63);
+    // starts &= starts - 1 clears the lowest set bit, visiting each start once.
+    for (auto starts = free & ~before; starts != 0; starts &= starts - 1) {
+      const std::uint64_t block = word * bits_per_word + std::countr_zero(starts);
+      classes.set(size_class(free_run_length(block, class_cap_blocks)));
+    }
+  }
+  return classes;
+}
+
 namespace {
 
 // The free run that ends at the current scan position. It survives word,
