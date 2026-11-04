@@ -43,6 +43,15 @@ struct Result {
   [[nodiscard]] double utilization() const;
 };
 
+// Each step grows usage by (1 - 2p) mean requests and allocates (1 - p) of one,
+// so at full: total_allocated_bytes ~= churn_factor(p) * used_bytes.
+// Example: p = 0.49 gives 25.5; p = 0.45 gives 5.5.
+[[nodiscard]] double churn_factor(double release_probability);
+
+// The five scenarios from the design, in report order:
+// fixed-1m, small (p = 0.45, to bound its step count), large, uniform, bimodal.
+[[nodiscard]] const std::vector<Scenario>& standard_scenarios();
+
 // Runs random writes and deletes against an empty allocator until the first
 // allocation fails with no_contiguous_space. Each step deletes a uniformly chosen
 // live record with probability release_probability (or writes, if none is live).

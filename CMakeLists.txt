@@ -38,6 +38,12 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
   target_compile_options(disk_space_workload PRIVATE -Wall -Wextra -Wpedantic -Werror)
 endif()
 
+add_executable(workload_runner tools/workload_runner.cpp)
+target_link_libraries(workload_runner PRIVATE disk_space_workload)
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+  target_compile_options(workload_runner PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+
 include(CTest)
 if(BUILD_TESTING)
   # White-box tests may include src/ for the test-only layout accessor.
@@ -57,4 +63,11 @@ if(BUILD_TESTING)
   add_allocator_test(allocator_release)
   add_allocator_test(workload)
   target_link_libraries(workload_test PRIVATE disk_space_workload)
+
+  # Smoke tests for the command line: every scenario fills 1 GiB; bad input exits non-zero.
+  add_test(NAME workload_runner_all_1gib
+           COMMAND workload_runner --scenario all --capacity-gib 1)
+  add_test(NAME workload_runner_rejects_bad_scenario
+           COMMAND workload_runner --scenario no-such-scenario)
+  set_tests_properties(workload_runner_rejects_bad_scenario PROPERTIES WILL_FAIL TRUE)
 endif()
