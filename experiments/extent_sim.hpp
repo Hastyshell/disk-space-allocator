@@ -99,6 +99,7 @@ class ExtentSim {
         .total_released_bytes = released_bytes_,
         .metadata_bytes = 0,  // not modeled; use free_extent_count() instead
         .peak_metadata_bytes = 0,
+        .reserved_bytes = 0,
     };
   }
 

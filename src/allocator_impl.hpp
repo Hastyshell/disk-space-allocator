@@ -86,6 +86,11 @@ struct Allocator::Impl {
   // Range helpers over blocks [first_block, +count). Precondition: in bounds, count >= 1.
   // True iff every block in the range is used.
   [[nodiscard]] bool is_used(std::uint64_t first_block, std::uint64_t count) const;
+  // True iff every block in the range is free.
+  [[nodiscard]] bool is_free(std::uint64_t first_block, std::uint64_t count) const;
+  // Geometry rule shared by release and the reservation calls: positive, 4 KiB
+  // aligned, at most 4 MiB, inside capacity, checked without overflow.
+  [[nodiscard]] bool valid_extent(Extent extent) const;
   // Marks the range used in L0, then refreshes its summaries. Range must be entirely free.
   void mark_used(std::uint64_t first_block, std::uint64_t count);
   // Marks the range free in L0, then refreshes its summaries. Range must be entirely used.
@@ -164,6 +169,7 @@ struct Allocator::Impl {
   std::uint64_t successful_releases = 0;
   std::uint64_t total_allocated_bytes = 0;
   std::uint64_t total_released_bytes = 0;
+  std::uint64_t reserved_bytes = 0;
   std::size_t metadata_bytes = 0;
 };
 

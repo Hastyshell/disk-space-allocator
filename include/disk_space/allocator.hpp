@@ -22,6 +22,7 @@ struct Extent {
 enum class AllocationError {
   invalid_size,
   no_contiguous_space,
+  invalid_reservation,  // allocate_from: the window is not reserved space or too small
 };
 
 enum class ReleaseError {
@@ -39,6 +40,9 @@ struct Snapshot {
   std::uint64_t total_released_bytes;
   std::size_t metadata_bytes;
   std::size_t peak_metadata_bytes;
+  // Reserved by reserve()/reserve_at() and not yet handed out: neither free nor
+  // used. capacity = used + reserved + free.
+  std::uint64_t reserved_bytes;
 };
 
 // Manages addresses only; performs no disk I/O and provides no persistence.
@@ -70,6 +74,27 @@ class Allocator final {
 
   // Exact diagnostic, potentially a full scan. Avoid in the timed hot path.
   [[nodiscard]] std::uint64_t largest_free_extent_bytes() const;
+
+  // ---- Preallocation ----
+  // A reservation holds a contiguous window that nobody else can allocate, without
+  // counting it as used. Pieces are then handed out from its front with
+  // allocate_from; each piece is an ordinary allocation (release it with release).
+  // The caller owns the window and must return what is left with
+  // release_reservation. Same size rules as allocate.
+
+  // Reserves a window by good fit.
+  [[nodiscard]] std::expected<Extent, AllocationError> reserve(std::uint64_t size_bytes);
+  // Reserves exactly [offset, offset + size) if all of it is free; otherwise
+  // no_contiguous_space (invalid_size for bad geometry). Used to extend a window
+  // right where the previous one ended.
+  [[nodiscard]] std::expected<Extent, AllocationError> reserve_at(std::uint64_t offset_bytes,
+                                                                  std::uint64_t size_bytes);
+  // Takes size_bytes from the front of `window` as an allocation and shrinks the
+  // window. invalid_reservation if the window does not cover it with reserved space.
+  [[nodiscard]] std::expected<Extent, AllocationError> allocate_from(Extent& window,
+                                                                     std::uint64_t size_bytes);
+  // Returns a window's remaining reserved space to the free pool.
+  [[nodiscard]] std::expected<void, ReleaseError> release_reservation(Extent window);
 
  private:
   friend struct AllocatorTestAccess;
