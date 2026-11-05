@@ -34,6 +34,7 @@ nix develop -c cmake --build --preset release
 ./build/release/workload_runner --scenario all --capacity-gib 1024   # ~5.5 min
 ./build/release/policy_compare --capacity-gib 4 --seeds 5
 ./build/release/thread_scaling
+./build/release/preallocation_compare
 
 # Formatting (must report nothing)
 nix develop -c clang-format --dry-run src/* tools/* tests/* experiments/*
@@ -50,6 +51,7 @@ binary of whatever was built last.
 | --- | --- |
 | `include/disk_space/allocator.hpp` | Public API: `Allocator`, `Extent`, errors, `Snapshot`. PImpl. |
 | `include/disk_space/sharded_allocator.hpp`, `src/sharded_allocator.cpp` | `ShardedAllocator`: N `Allocator` shards; size-class shard choice via lock-free class masks. |
+| `include/disk_space/append_stream.hpp`, `src/append_stream.cpp` | `AppendStream`: preallocating windows over `reserve`/`reserve_up_to`/`allocate_from`. |
 | `src/allocator_impl.hpp` | Private `Allocator::Impl`: layout constants, L0/L1/L2 arrays, counters, mutex. |
 | `src/allocator.cpp` | Initialization, summary and class-index refresh, good-fit search, free-space walk (largest run), range helpers, public operations. |
 | `tools/workload.{hpp,cpp}` | Workload core: scenarios, live records, `run_until_full`. Public allocator API only. |
@@ -100,6 +102,8 @@ binary of whatever was built last.
   choice across shards (home-first sharding measured 3-5 points lower): anything it
   reads without a lock (class masks) is a hint, re-checked under the chosen shard's
   lock before committing. Measure utilization single-threaded.
+- Reserved space (`reserved_bytes`) is neither used nor free; utilization counts
+  only data. A window is the caller's to return (`release_reservation`).
 - `release` trusts ownership by design: it rejects ranges with free blocks, not
   forged subranges or stale extents after reuse (a start bitmap would cost +32 MiB).
 
