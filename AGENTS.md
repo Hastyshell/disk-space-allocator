@@ -49,6 +49,7 @@ binary of whatever was built last.
 | Path | Role |
 | --- | --- |
 | `include/disk_space/allocator.hpp` | Public API: `Allocator`, `Extent`, errors, `Snapshot`. PImpl. |
+| `include/disk_space/sharded_allocator.hpp`, `src/sharded_allocator.cpp` | `ShardedAllocator`: N `Allocator` shards; size-class shard choice via lock-free class masks. |
 | `src/allocator_impl.hpp` | Private `Allocator::Impl`: layout constants, L0/L1/L2 arrays, counters, mutex. |
 | `src/allocator.cpp` | Initialization, summary and class-index refresh, good-fit search, free-space walk (largest run), range helpers, public operations. |
 | `tools/workload.{hpp,cpp}` | Workload core: scenarios, live records, `run_until_full`. Public allocator API only. |
@@ -95,9 +96,12 @@ binary of whatever was built last.
 - Bounds checks use `size > capacity - offset`, never `offset + size`.
 - On macOS `std::size_t` and `std::uint64_t` are distinct types. Give `std::min`
   and `std::max` an explicit template argument or matching operand types.
-- One mutex guards all shared state. Change the concurrency design only after a
-  benchmark shows the need (sharding is the planned direction). Measure utilization
-  single-threaded.
+- One mutex guards each `Allocator`. `ShardedAllocator` must keep good fit's class
+  choice across shards (home-first sharding measured 3-5 points lower): anything it
+  reads without a lock (class masks) is a hint, re-checked under the chosen shard's
+  lock before committing. Measure utilization single-threaded.
+- `release` trusts ownership by design: it rejects ranges with free blocks, not
+  forged subranges or stale extents after reuse (a start bitmap would cost +32 MiB).
 
 ## Working agreements
 
