@@ -59,6 +59,12 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
   target_compile_options(thread_scaling PRIVATE -Wall -Wextra -Wpedantic -Werror)
 endif()
 
+add_executable(preallocation_compare experiments/preallocation_compare.cpp)
+target_link_libraries(preallocation_compare PRIVATE disk_space::allocator)
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+  target_compile_options(preallocation_compare PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+
 include(CTest)
 if(BUILD_TESTING)
   # White-box tests may include src/ for the test-only layout accessor.
