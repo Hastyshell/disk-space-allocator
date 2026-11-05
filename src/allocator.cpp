@@ -156,6 +156,14 @@ void for_each_l0_segment(std::uint64_t first_block, std::uint64_t count, Visit v
 
 }  // namespace
 
+bool Allocator::Impl::is_free(std::uint64_t first_block, std::uint64_t count) const {
+  bool free = true;
+  for_each_l0_segment(first_block, count, [&](std::uint64_t word, std::uint64_t mask) {
+    free = free && (l0[word] & mask) == mask;  // every selected bit is 1: all free
+  });
+  return free;
+}
+
 bool Allocator::Impl::is_used(std::uint64_t first_block, std::uint64_t count) const {
   bool used = true;
   for_each_l0_segment(first_block, count, [&](std::uint64_t word, std::uint64_t mask) {
@@ -469,6 +477,79 @@ std::expected<Extent, AllocationError> Allocator::allocate(std::uint64_t size_by
   return impl_->commit_allocation(*first_block, needed_blocks);
 }
 
+std::expected<Extent, AllocationError> Allocator::reserve(std::uint64_t size_bytes) {
+  if (!impl_->valid_extent({0, size_bytes})) {
+    return std::unexpected(AllocationError::invalid_size);
+  }
+  const auto needed_blocks = size_bytes / block_size_bytes;
+  std::lock_guard lock(impl_->mutex);
+  const auto first_block = impl_->find_good_fit(needed_blocks);
+  if (!first_block) {
+    return std::unexpected(AllocationError::no_contiguous_space);
+  }
+  impl_->mark_used(*first_block, needed_blocks);
+  impl_->reserved_bytes += size_bytes;
+  return Extent{*first_block * block_size_bytes, size_bytes};
+}
+
+std::expected<Extent, AllocationError> Allocator::reserve_at(std::uint64_t offset_bytes,
+                                                             std::uint64_t size_bytes) {
+  if (!impl_->valid_extent({offset_bytes, size_bytes})) {
+    return std::unexpected(AllocationError::invalid_size);
+  }
+  const auto first_block = offset_bytes / block_size_bytes;
+  const auto count = size_bytes / block_size_bytes;
+  std::lock_guard lock(impl_->mutex);
+  if (!impl_->is_free(first_block, count)) {
+    return std::unexpected(AllocationError::no_contiguous_space);
+  }
+  impl_->mark_used(first_block, count);
+  impl_->reserved_bytes += size_bytes;
+  return Extent{offset_bytes, size_bytes};
+}
+
+std::expected<Extent, AllocationError> Allocator::allocate_from(Extent& window,
+                                                                std::uint64_t size_bytes) {
+  if (!impl_->valid_extent({0, size_bytes})) {
+    return std::unexpected(AllocationError::invalid_size);
+  }
+  // The piece is the front of the window; the window must cover it.
+  const Extent piece{window.offset_bytes, size_bytes};
+  if (size_bytes > window.size_bytes || !impl_->valid_extent(piece)) {
+    return std::unexpected(AllocationError::invalid_reservation);
+  }
+  const auto first_block = piece.offset_bytes / block_size_bytes;
+  const auto count = size_bytes / block_size_bytes;
+  std::lock_guard lock(impl_->mutex);
+  // Reserved blocks are marked used in L0. Free blocks, or more than is reserved
+  // in total, cannot be a reservation. (Allocated data is indistinguishable from a
+  // reservation in L0; as with release, the caller vouches for ownership.)
+  if (!impl_->is_used(first_block, count) || impl_->reserved_bytes < size_bytes) {
+    return std::unexpected(AllocationError::invalid_reservation);
+  }
+  impl_->reserved_bytes -= size_bytes;
+  ++impl_->successful_allocations;
+  impl_->total_allocated_bytes += size_bytes;
+  window.offset_bytes += size_bytes;
+  window.size_bytes -= size_bytes;
+  return piece;
+}
+
+std::expected<void, ReleaseError> Allocator::release_reservation(Extent window) {
+  if (!impl_->valid_extent(window)) {
+    return std::unexpected(ReleaseError::invalid_extent);
+  }
+  const auto first_block = window.offset_bytes / block_size_bytes;
+  const auto count = window.size_bytes / block_size_bytes;
+  std::lock_guard lock(impl_->mutex);
+  if (!impl_->is_used(first_block, count) || impl_->reserved_bytes < window.size_bytes) {
+    return std::unexpected(ReleaseError::invalid_extent);
+  }
+  impl_->mark_free(first_block, count);
+  impl_->reserved_bytes -= window.size_bytes;
+  return {};
+}
+
 std::size_t Allocator::request_class(std::uint64_t size_bytes) {
   return Impl::size_class(size_bytes / block_size_bytes);
 }
@@ -527,19 +608,23 @@ std::optional<Extent> Allocator::Impl::allocate_if_class_at_most(std::uint64_t n
   return commit_allocation(*first_block, needed_blocks);
 }
 
+bool Allocator::Impl::valid_extent(Extent extent) const {
+  const auto capacity_bytes = block_count * block_size_bytes;
+  const auto [offset, size] = extent;
+  return size != 0 && size % block_size_bytes == 0 && size <= max_request_bytes &&
+         offset % block_size_bytes == 0 && offset < capacity_bytes &&
+         // Subtraction form: offset < capacity here, so it never wraps, and unlike
+         // offset + size it stays overflow-free even if the checks above are reordered.
+         size <= capacity_bytes - offset;
+}
+
 std::expected<void, ReleaseError> Allocator::release(Extent extent) {
   // Geometry is validated before locking: block_count never changes after construction.
-  const auto capacity_bytes = impl_->block_count * block_size_bytes;
-  const auto [offset, size] = extent;
-  if (size == 0 || size % block_size_bytes != 0 || size > max_request_bytes ||
-      offset % block_size_bytes != 0 || offset >= capacity_bytes ||
-      // Subtraction form: offset < capacity here, so it never wraps, and unlike
-      // offset + size it stays overflow-free even if the checks above are reordered.
-      size > capacity_bytes - offset) {
+  if (!impl_->valid_extent(extent)) {
     return std::unexpected(ReleaseError::invalid_extent);
   }
-  const auto first_block = offset / block_size_bytes;
-  const auto count = size / block_size_bytes;
+  const auto first_block = extent.offset_bytes / block_size_bytes;
+  const auto count = extent.size_bytes / block_size_bytes;
 
   std::lock_guard lock(impl_->mutex);
   // A free block inside means a double release or a range never allocated.
@@ -549,7 +634,7 @@ std::expected<void, ReleaseError> Allocator::release(Extent extent) {
   }
   impl_->mark_free(first_block, count);
   ++impl_->successful_releases;
-  impl_->total_released_bytes += size;
+  impl_->total_released_bytes += extent.size_bytes;
   return {};
 }
 
@@ -565,6 +650,7 @@ Snapshot Allocator::snapshot() const {
       .total_released_bytes = impl_->total_released_bytes,
       .metadata_bytes = impl_->metadata_bytes,
       .peak_metadata_bytes = impl_->metadata_bytes,
+      .reserved_bytes = impl_->reserved_bytes,
   };
 }
 

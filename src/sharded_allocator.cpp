@@ -153,6 +153,7 @@ Snapshot ShardedAllocator::snapshot() const {
     total.total_released_bytes += s.total_released_bytes;
     total.metadata_bytes += s.metadata_bytes;
     total.peak_metadata_bytes += s.peak_metadata_bytes;
+    total.reserved_bytes += s.reserved_bytes;
   }
   const auto own = sizeof(ShardedAllocator) + shards_.capacity() * sizeof(shards_[0]);
   total.metadata_bytes += own;
