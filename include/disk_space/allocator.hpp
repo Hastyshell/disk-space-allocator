@@ -89,6 +89,12 @@ class Allocator final {
   // right where the previous one ended.
   [[nodiscard]] std::expected<Extent, AllocationError> reserve_at(std::uint64_t offset_bytes,
                                                                   std::uint64_t size_bytes);
+  // Reserves the free run starting exactly at offset, up to max_bytes long, if it
+  // is at least min_bytes long; otherwise no_contiguous_space. Grows a window in
+  // place by whatever room there is.
+  [[nodiscard]] std::expected<Extent, AllocationError> reserve_up_to(std::uint64_t offset_bytes,
+                                                                     std::uint64_t min_bytes,
+                                                                     std::uint64_t max_bytes);
   // Takes size_bytes from the front of `window` as an allocation and shrinks the
   // window. invalid_reservation if the window does not cover it with reserved space.
   [[nodiscard]] std::expected<Extent, AllocationError> allocate_from(Extent& window,

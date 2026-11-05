@@ -508,6 +508,25 @@ std::expected<Extent, AllocationError> Allocator::reserve_at(std::uint64_t offse
   return Extent{offset_bytes, size_bytes};
 }
 
+std::expected<Extent, AllocationError> Allocator::reserve_up_to(std::uint64_t offset_bytes,
+                                                                std::uint64_t min_bytes,
+                                                                std::uint64_t max_bytes) {
+  if (min_bytes > max_bytes || !impl_->valid_extent({offset_bytes, min_bytes}) ||
+      !impl_->valid_extent({0, max_bytes})) {
+    return std::unexpected(AllocationError::invalid_size);
+  }
+  const auto first_block = offset_bytes / block_size_bytes;
+  std::lock_guard lock(impl_->mutex);
+  // free_run_length stops at a used block or at capacity, and at the cap.
+  const auto run = impl_->free_run_length(first_block, max_bytes / block_size_bytes);
+  if (run < min_bytes / block_size_bytes) {
+    return std::unexpected(AllocationError::no_contiguous_space);
+  }
+  impl_->mark_used(first_block, run);
+  impl_->reserved_bytes += run * block_size_bytes;
+  return Extent{offset_bytes, run * block_size_bytes};
+}
+
 std::expected<Extent, AllocationError> Allocator::allocate_from(Extent& window,
                                                                 std::uint64_t size_bytes) {
   if (!impl_->valid_extent({0, size_bytes})) {

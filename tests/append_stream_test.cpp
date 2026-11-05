@@ -176,6 +176,30 @@ void append_fails_only_when_its_size_does_not_fit() {
           "zero size should be invalid");
 }
 
+// A request that is not a power of two must still try its exact size: here only
+// 12 KiB is free and halving a 32 KiB window goes 32, 16, 8.
+void exact_size_is_tried_after_halving() {
+  Allocator allocator(64 * kib);
+  const auto big = allocator.allocate(52 * kib);
+  require(big.has_value(), "setup");
+  AppendStream stream(allocator, 32 * kib);
+  const auto piece = stream.append(12 * kib);
+  require(piece && piece->offset_bytes == 52 * kib, "12 KiB fits exactly and must be found");
+}
+
+// With no room for a full window, the window halves rather than shrinking straight
+// to the request: only 16 KiB is free and the window is 32 KiB, so the stream
+// should hold a 16 KiB window (12 KiB left after a 4 KiB piece), not just 4 KiB.
+void window_halves_when_space_is_short() {
+  Allocator allocator(64 * kib);
+  const auto big = allocator.allocate(48 * kib);
+  require(big.has_value(), "setup");
+  AppendStream stream(allocator, 32 * kib);
+  const auto piece = stream.append(4 * kib);
+  require(piece && piece->offset_bytes == 48 * kib, "should use the free 16 KiB");
+  require(stream.reserved_bytes() == 12 * kib, "the window should have halved to 16 KiB");
+}
+
 void pieces_release_individually() {
   Allocator allocator(16 * mib);
   AppendStream stream(allocator, 1 * mib);
@@ -204,6 +228,8 @@ int main() {
       {"close returns the window", close_returns_the_window},
       {"append fails only when its size does not fit",
        append_fails_only_when_its_size_does_not_fit},
+      {"exact size is tried after halving", exact_size_is_tried_after_halving},
+      {"window halves when space is short", window_halves_when_space_is_short},
       {"pieces release individually", pieces_release_individually},
   };
   for (const auto& [name, run] : cases) {
