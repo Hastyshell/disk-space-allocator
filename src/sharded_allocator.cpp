@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <disk_space/sharded_allocator.hpp>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 
 namespace disk_space {
@@ -51,18 +52,45 @@ ShardedAllocator::ShardedAllocator(std::uint64_t capacity_bytes, std::size_t sha
 ShardedAllocator::~ShardedAllocator() = default;
 
 std::expected<Extent, AllocationError> ShardedAllocator::allocate(std::uint64_t size_bytes) {
-  const auto home = thread_home_index() % shards_.size();
-  for (std::size_t i = 0; i < shards_.size(); ++i) {
-    const auto shard = (home + i) % shards_.size();
-    const auto result = shards_[shard]->allocate(size_bytes);
-    if (result) {
-      return Extent{shard * shard_bytes_ + result->offset_bytes, result->size_bytes};
+  if (size_bytes == 0 || size_bytes % block_size_bytes != 0 || size_bytes > max_request_bytes) {
+    return std::unexpected(AllocationError::invalid_size);
+  }
+  const auto count = shards_.size();
+  const auto home = thread_home_index() % count;
+  const auto global = [&](std::size_t shard, Extent local) {
+    return Extent{shard * shard_bytes_ + local.offset_bytes, local.size_bytes};
+  };
+
+  // 1. A run of the request's own class is the best any shard can offer, so if
+  //    the home shard has one, nothing is lost by not looking elsewhere. This is
+  //    the common, contention-free path.
+  const auto own = Allocator::request_class(size_bytes);
+  if (const auto local = shards_[home]->allocate_if_class_at_most(size_bytes, own)) {
+    return global(home, *local);
+  }
+  // 2. Otherwise good fit across shards: take the shard whose best run has the
+  //    smallest class (ties go to the shard closest after home). Another thread
+  //    may change that shard before we commit; then the conditional allocation
+  //    declines and we look again. Each retry follows a change by another thread.
+  for (;;) {
+    std::optional<std::size_t> best_shard;
+    std::size_t best_class = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+      const auto shard = (home + i) % count;
+      const auto c = shards_[shard]->good_fit_class(size_bytes);
+      if (c && (!best_shard || *c < best_class)) {
+        best_shard = shard;
+        best_class = *c;
+      }
     }
-    if (result.error() == AllocationError::invalid_size) {
-      return result;  // the same for every shard
+    if (!best_shard) {
+      return std::unexpected(AllocationError::no_contiguous_space);
+    }
+    if (const auto local =
+            shards_[*best_shard]->allocate_if_class_at_most(size_bytes, best_class)) {
+      return global(*best_shard, *local);
     }
   }
-  return std::unexpected(AllocationError::no_contiguous_space);
 }
 
 std::expected<void, ReleaseError> ShardedAllocator::release(Extent extent) {

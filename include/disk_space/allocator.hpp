@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <expected>
 #include <memory>
+#include <optional>
 
 namespace disk_space {
 
@@ -72,6 +73,17 @@ class Allocator final {
 
  private:
   friend struct AllocatorTestAccess;
+  friend class ShardedAllocator;
+
+  // Hooks for ShardedAllocator to compare shards by size class. size_bytes must
+  // already be valid. The size class of a request of size_bytes, and of the free
+  // run good fit would choose here (none if nothing fits):
+  [[nodiscard]] static std::size_t request_class(std::uint64_t size_bytes);
+  [[nodiscard]] std::optional<std::size_t> good_fit_class(std::uint64_t size_bytes) const;
+  // Allocates as allocate() does, but only if good fit's run has a class <=
+  // max_class; otherwise changes nothing and returns none.
+  [[nodiscard]] std::optional<Extent> allocate_if_class_at_most(std::uint64_t size_bytes,
+                                                                std::size_t max_class);
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };

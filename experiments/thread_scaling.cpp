@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <disk_space/allocator.hpp>
+#include <disk_space/sharded_allocator.hpp>
 #include <format>
 #include <iostream>
 #include <memory>
@@ -27,8 +28,8 @@ using disk_space::Extent;
 
 constexpr std::uint64_t capacity = std::uint64_t{64} << 30;
 
-void run_ops(Allocator& allocator, std::vector<Extent>& live, std::uint64_t ops,
-             std::uint64_t seed) {
+template <typename Target>
+void run_ops(Target& allocator, std::vector<Extent>& live, std::uint64_t ops, std::uint64_t seed) {
   std::mt19937_64 rng(seed);
   std::uniform_int_distribution<std::uint64_t> size(1, 1024);
   std::bernoulli_distribution release(0.5);
@@ -44,8 +45,8 @@ void run_ops(Allocator& allocator, std::vector<Extent>& live, std::uint64_t ops,
   }
 }
 
-double measure(unsigned threads, std::uint64_t ops_per_thread) {
-  Allocator allocator(capacity);
+template <typename Target>
+double measure_shared(Target& allocator, unsigned threads, std::uint64_t ops_per_thread) {
   std::vector<std::vector<Extent>> live(threads);
   std::mt19937_64 rng(1);
   std::uniform_int_distribution<std::uint64_t> size(1, 1024);
@@ -58,7 +59,8 @@ double measure(unsigned threads, std::uint64_t ops_per_thread) {
   const auto start = std::chrono::steady_clock::now();
   std::vector<std::thread> workers;
   for (unsigned t = 0; t < threads; ++t) {
-    workers.emplace_back(run_ops, std::ref(allocator), std::ref(live[t]), ops_per_thread, 100 + t);
+    workers.emplace_back(run_ops<Target>, std::ref(allocator), std::ref(live[t]), ops_per_thread,
+                         100 + t);
   }
   for (auto& worker : workers) {
     worker.join();
@@ -87,8 +89,8 @@ double measure_independent(unsigned threads, std::uint64_t ops_per_thread) {
   const auto start = std::chrono::steady_clock::now();
   std::vector<std::thread> workers;
   for (unsigned t = 0; t < threads; ++t) {
-    workers.emplace_back(run_ops, std::ref(*allocators[t]), std::ref(live[t]), ops_per_thread,
-                         100 + t);
+    workers.emplace_back(run_ops<Allocator>, std::ref(*allocators[t]), std::ref(live[t]),
+                         ops_per_thread, 100 + t);
   }
   for (auto& worker : workers) {
     worker.join();
@@ -111,12 +113,18 @@ int main(int argc, char** argv) {
   std::cout << std::format("64 GiB at ~50 % use, {} ops per thread, hardware threads: {}\n",
                            ops_per_thread, std::thread::hardware_concurrency());
   std::cout << "total Mops/s; shared = one allocator and one lock for all threads,\n"
-               "private = one allocator per thread over 1/N of the space (no sharing)\n";
-  std::cout << std::format("{:>7} {:>10} {:>10}\n", "threads", "shared", "private");
+               "sharded = ShardedAllocator with 16 shards, private = one allocator per\n"
+               "thread over 1/N of the space (no sharing at all)\n";
+  std::cout << std::format("{:>7} {:>10} {:>10} {:>10}\n", "threads", "shared", "sharded",
+                           "private");
   for (const unsigned threads : {1U, 2U, 4U, 8U}) {
-    const auto shared = measure(threads, ops_per_thread);
+    Allocator single(capacity);
+    disk_space::ShardedAllocator sharded(capacity, 16);
+    const auto shared = measure_shared(single, threads, ops_per_thread);
+    const auto split = measure_shared(sharded, threads, ops_per_thread);
     const auto independent = measure_independent(threads, ops_per_thread);
-    std::cout << std::format("{:>7} {:>10.2f} {:>10.2f}\n", threads, shared, independent);
+    std::cout << std::format("{:>7} {:>10.2f} {:>10.2f} {:>10.2f}\n", threads, shared, split,
+                             independent);
     std::cout.flush();
   }
 }
