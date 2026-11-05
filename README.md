@@ -23,6 +23,7 @@ cmake --preset release && cmake --build --preset release
 ./build/release/workload_runner --scenario all            # 1 TiB, about 5.5 minutes
 ./build/release/workload_runner --scenario small --capacity-gib 16 --seed 7
 ./build/release/policy_compare --capacity-gib 4 --seeds 5 # policy experiment
+./build/release/preallocation_compare                     # preallocation experiment
 ```
 
 `workload_runner` flags: `--scenario fixed-1m|small|large|uniform|bimodal|all`,
@@ -117,6 +118,34 @@ Utilization with 16 shards, single-threaded, vs one `Allocator` (64 GiB, seed 1)
 `small` 98.480 vs 98.484, `large` 97.170 vs 97.238, `uniform` 97.511 vs 97.834,
 `bimodal` and `fixed-1m` equal. Cross-shard work (probes, and releases of extents
 in other shards) keeps it below the private ceiling.
+
+### Preallocation (bonus)
+
+A file written by small interleaved appends scatters across the disk.
+`AppendStream` (`include/disk_space/append_stream.hpp`) keeps a reserved window
+(default 4 MiB) ahead of each object's data and hands out every append from its
+front. Reserved space is tracked separately (`Snapshot::reserved_bytes`): it is
+neither used nor free, so utilization counts only data. When a window runs out the
+stream returns its leftover, grows in place by whatever room follows the data
+(`Allocator::reserve_up_to`), else reserves a full window by good fit, then halves
+of it, and finally the exact request, so an append fails only when its own size
+fits nowhere. Pieces are ordinary allocations; `close()` returns the window.
+
+`./build/release/preallocation_compare` (16 GiB, 64 interleaved writers, files
+1-64 MiB, appends 4-64 KiB; runs until an append fails even after every writer
+returned its window), seeds 1-3:
+
+| Window | Utilization | Fragments per file | MiB per fragment |
+| --- | --- | --- | --- |
+| none | 99.99-100 % | 976-985 | 0.03 |
+| 256 KiB | 95.8 % | 124-126 | 0.26 |
+| 1 MiB | 98.9-99.0 % | 30-31 | 1.07 |
+| **4 MiB** | **99.7 %** | **8** | **4.1** |
+
+4 MiB windows cut fragments about 120x (an average 32 MiB file in 8 pieces) for
+0.3 points of utilization. The cost comes from refills whose in-place growth
+fails: they return leftovers smaller than the request, which only end-game appends
+reuse, so smaller windows (more refills) lose more.
 
 ### Why good fit: measured, not assumed
 
@@ -242,6 +271,7 @@ way); equivalent mutants are explained in commit messages.
 | `allocator_class_index` | incremental index equals a rebuild after every random step |
 | `allocator_good_fit` | search equals the simulator on 40 random layouts |
 | `allocator_concurrency` | 8 threads, no overlapping extents (atomic ownership map), consistent snapshots, summaries intact |
+| `allocator_reservation`, `append_stream` | reservation accounting, in-place and exact placement, misuse; stream contiguity, in-place refill, halving, zero window == allocate |
 | `sharded_allocator` | shard geometry, "full" only when every shard fails, each shard-choice path (over all placements), 1 shard == plain allocator, 8-thread stress |
 | `workload`, `extent_sim` | runner semantics; simulator equals the allocator exactly |
 
