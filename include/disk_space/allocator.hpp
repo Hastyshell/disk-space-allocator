@@ -80,10 +80,18 @@ class Allocator final {
   // run good fit would choose here (none if nothing fits):
   [[nodiscard]] static std::size_t request_class(std::uint64_t size_bytes);
   [[nodiscard]] std::optional<std::size_t> good_fit_class(std::uint64_t size_bytes) const;
+  // The smallest class all of whose runs fit size_bytes (may be 112: none).
+  [[nodiscard]] static std::size_t guaranteed_class(std::uint64_t size_bytes);
+  // Lock-free hint: the smallest class >= from that currently has a free run here.
+  [[nodiscard]] std::optional<std::size_t> published_class_at_least(std::size_t from) const;
   // Allocates as allocate() does, but only if good fit's run has a class <=
   // max_class; otherwise changes nothing and returns none.
   [[nodiscard]] std::optional<Extent> allocate_if_class_at_most(std::uint64_t size_bytes,
                                                                 std::size_t max_class);
+  // As allocate_if_class_at_most, but returns none at once if another thread holds
+  // this allocator's lock, so a caller can try elsewhere instead of waiting.
+  [[nodiscard]] std::optional<Extent> try_allocate_if_class_at_most(std::uint64_t size_bytes,
+                                                                    std::size_t max_class);
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };

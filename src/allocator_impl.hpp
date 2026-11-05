@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <bitset>
 #include <cstddef>
@@ -132,6 +133,9 @@ struct Allocator::Impl {
 
   // Marks a found run used and counts the allocation. Caller holds mutex.
   Extent commit_allocation(std::uint64_t first_block, std::uint64_t needed_blocks);
+  // Good fit, committed only if the chosen run's class is <= max_class. Caller holds mutex.
+  std::optional<Extent> allocate_if_class_at_most(std::uint64_t needed_blocks,
+                                                  std::size_t max_class);
 
   const std::uint64_t block_count;
   mutable std::mutex mutex;
@@ -150,6 +154,11 @@ struct Allocator::Impl {
   std::vector<std::uint64_t> class_groups;
   std::vector<std::uint64_t> class_summary;
   std::array<std::uint64_t, size_class_count> class_group_count{};
+  // Classes with count > 0, published for lock-free readers (ShardedAllocator).
+  // Written under mutex only when a count changes between 0 and 1, so it changes
+  // far less often than allocations happen. Readers treat it as a hint: every
+  // decision based on it is re-checked under the mutex before committing.
+  std::array<std::atomic<std::uint64_t>, 2> published_classes{};
 
   std::uint64_t successful_allocations = 0;
   std::uint64_t successful_releases = 0;

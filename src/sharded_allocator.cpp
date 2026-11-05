@@ -68,10 +68,46 @@ std::expected<Extent, AllocationError> ShardedAllocator::allocate(std::uint64_t 
   if (const auto local = shards_[home]->allocate_if_class_at_most(size_bytes, own)) {
     return global(home, *local);
   }
-  // 2. Otherwise good fit across shards: take the shard whose best run has the
-  //    smallest class (ties go to the shard closest after home). Another thread
-  //    may change that shard before we commit; then the conditional allocation
-  //    declines and we look again. Each retry follows a change by another thread.
+  // 1b. Other shards may hold an own-class run that fits. Their masks show which
+  //     have own-class runs at all; check a few of those, skipping any shard whose
+  //     lock is busy (usually another thread's home) instead of waiting for it.
+  constexpr std::size_t own_class_probes = 2;
+  for (std::size_t i = 1, probes = 0; i < count && probes < own_class_probes; ++i) {
+    const auto shard = (home + i) % count;
+    if (shards_[shard]->published_class_at_least(own) != std::optional<std::size_t>(own)) {
+      continue;
+    }
+    ++probes;
+    if (const auto local = shards_[shard]->try_allocate_if_class_at_most(size_bytes, own)) {
+      return global(shard, *local);
+    }
+  }
+  // 2. Otherwise pick the shard with the smallest class that surely fits, from each
+  //    shard's lock-free class mask, and lock only that shard. The commit re-checks
+  //    under its lock, so a stale mask costs a retry, never a wrong extent.
+  const auto guaranteed = Allocator::guaranteed_class(size_bytes);
+  for (std::size_t attempt = 0; attempt < count; ++attempt) {
+    std::optional<std::size_t> best_shard;
+    std::size_t best_class = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+      const auto shard = (home + i) % count;
+      const auto c = shards_[shard]->published_class_at_least(guaranteed);
+      if (c && (!best_shard || *c < best_class)) {
+        best_shard = shard;
+        best_class = *c;
+      }
+    }
+    if (!best_shard) {
+      break;  // no shard has a run that surely fits; only the locked search can tell
+    }
+    if (const auto local =
+            shards_[*best_shard]->allocate_if_class_at_most(size_bytes, best_class)) {
+      return global(*best_shard, *local);
+    }
+  }
+  // 3. Rare: only own-class runs (which may be too short) could fit, or races kept
+  //    beating step 2. Query every shard under its lock: good fit across shards.
+  //    Each retry follows a change by another thread.
   for (;;) {
     std::optional<std::size_t> best_shard;
     std::size_t best_class = 0;

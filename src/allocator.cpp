@@ -249,12 +249,18 @@ void Allocator::Impl::set_group_class(std::size_t size_class, std::size_t group,
   if (((word & bit) != 0) == present) {
     return;  // unchanged: the common case for most classes
   }
+  auto& published = published_classes[size_class / bits_per_word];
+  const auto class_bit = std::uint64_t{1} << (size_class % bits_per_word);
   if (present) {
     word |= bit;
-    ++class_group_count[size_class];
+    if (++class_group_count[size_class] == 1) {
+      published.fetch_or(class_bit, std::memory_order_relaxed);
+    }
   } else {
     word &= ~bit;
-    --class_group_count[size_class];
+    if (--class_group_count[size_class] == 0) {
+      published.fetch_and(~class_bit, std::memory_order_relaxed);
+    }
   }
   // Keep the summary bit equal to "this class word is nonzero".
   const auto word_index = group / bits_per_word;
@@ -467,6 +473,27 @@ std::size_t Allocator::request_class(std::uint64_t size_bytes) {
   return Impl::size_class(size_bytes / block_size_bytes);
 }
 
+std::size_t Allocator::guaranteed_class(std::uint64_t size_bytes) {
+  const auto blocks = size_bytes / block_size_bytes;
+  const auto own = Impl::size_class(blocks);
+  // Every run in a class whose minimum is >= blocks fits; the own class only
+  // qualifies when its minimum is exactly the request.
+  return Impl::class_min(own) == blocks ? own : own + 1;
+}
+
+std::optional<std::size_t> Allocator::published_class_at_least(std::size_t from) const {
+  for (auto word = from / 64; word < impl_->published_classes.size(); ++word) {
+    auto bits = impl_->published_classes[word].load(std::memory_order_relaxed);
+    if (word == from / 64) {
+      bits &= ~std::uint64_t{0} << (from % 64);
+    }
+    if (bits != 0) {
+      return word * 64 + static_cast<std::size_t>(std::countr_zero(bits));
+    }
+  }
+  return std::nullopt;
+}
+
 std::optional<std::size_t> Allocator::good_fit_class(std::uint64_t size_bytes) const {
   std::lock_guard lock(impl_->mutex);
   const auto first_block = impl_->find_good_fit(size_bytes / block_size_bytes);
@@ -478,14 +505,26 @@ std::optional<std::size_t> Allocator::good_fit_class(std::uint64_t size_bytes) c
 
 std::optional<Extent> Allocator::allocate_if_class_at_most(std::uint64_t size_bytes,
                                                            std::size_t max_class) {
-  const auto needed_blocks = size_bytes / block_size_bytes;
   std::lock_guard lock(impl_->mutex);
-  const auto first_block = impl_->find_good_fit(needed_blocks);
-  if (!first_block ||
-      Impl::size_class(impl_->free_run_length(*first_block, Impl::class_cap_blocks)) > max_class) {
+  return impl_->allocate_if_class_at_most(size_bytes / block_size_bytes, max_class);
+}
+
+std::optional<Extent> Allocator::try_allocate_if_class_at_most(std::uint64_t size_bytes,
+                                                               std::size_t max_class) {
+  std::unique_lock lock(impl_->mutex, std::try_to_lock);
+  if (!lock.owns_lock()) {
     return std::nullopt;
   }
-  return impl_->commit_allocation(*first_block, needed_blocks);
+  return impl_->allocate_if_class_at_most(size_bytes / block_size_bytes, max_class);
+}
+
+std::optional<Extent> Allocator::Impl::allocate_if_class_at_most(std::uint64_t needed_blocks,
+                                                                 std::size_t max_class) {
+  const auto first_block = find_good_fit(needed_blocks);
+  if (!first_block || size_class(free_run_length(*first_block, class_cap_blocks)) > max_class) {
+    return std::nullopt;
+  }
+  return commit_allocation(*first_block, needed_blocks);
 }
 
 std::expected<void, ReleaseError> Allocator::release(Extent extent) {
