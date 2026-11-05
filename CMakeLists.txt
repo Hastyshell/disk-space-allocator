@@ -8,7 +8,8 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 find_package(Threads REQUIRED)
 
-add_library(disk_space_allocator STATIC src/allocator.cpp src/sharded_allocator.cpp)
+add_library(disk_space_allocator STATIC src/allocator.cpp src/sharded_allocator.cpp
+                                        src/append_stream.cpp)
 add_library(disk_space::allocator ALIAS disk_space_allocator)
 target_compile_features(disk_space_allocator PUBLIC cxx_std_23)
 target_include_directories(disk_space_allocator PUBLIC
@@ -81,6 +82,7 @@ if(BUILD_TESTING)
   add_allocator_test(allocator_good_fit)
   add_allocator_test(allocator_concurrency)
   add_allocator_test(allocator_reservation)
+  add_allocator_test(append_stream)
   add_allocator_test(sharded_allocator)
   target_link_libraries(sharded_allocator_test PRIVATE disk_space_workload Threads::Threads)
   target_link_libraries(allocator_concurrency_test PRIVATE Threads::Threads)
