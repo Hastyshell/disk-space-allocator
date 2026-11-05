@@ -11,9 +11,10 @@ namespace disk_space {
 // with preallocation: a reserved window sits ahead of the data and each append
 // takes its piece from the window's front, so consecutive appends are contiguous.
 // When the window runs out, its leftover is returned and the next window is
-// reserved right where it ended if that space is free; otherwise by good fit
-// elsewhere; otherwise just the requested size. An append therefore fails only
-// when no free run of its size exists outside other reservations.
+// reserved right where the data ends, taking whatever room is free there (up to a
+// full window); otherwise by good fit elsewhere, trying a full window and then
+// halves of it down to the requested size. An append therefore fails only when no
+// free run of its size exists outside other reservations.
 //
 // window_bytes = 0 disables preallocation (every append is a plain allocate).
 // Pieces are ordinary allocations: release each with Allocator::release.

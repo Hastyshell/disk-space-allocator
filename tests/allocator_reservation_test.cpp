@@ -97,6 +97,30 @@ void reserve_at_places_exactly() {
   require_summaries_consistent(allocator, 16 * mib, "after reserve_at");
 }
 
+void reserve_up_to_takes_what_is_free() {
+  Allocator allocator(16 * mib);
+  const auto a = *allocator.allocate(64 * kib);        // [0, 64K)
+  const auto b = *allocator.allocate(40 * kib);        // [64K, 104K)
+  const auto c = *allocator.allocate(4 * kib);         // [104K, 108K) stays used
+  require(allocator.release(b).has_value(), "setup");  // 40 KiB free at 64K
+  const auto partial = allocator.reserve_up_to(64 * kib, 16 * kib, 1 * mib);
+  require(partial && partial->offset_bytes == 64 * kib && partial->size_bytes == 40 * kib,
+          "reserve_up_to should take the 40 KiB that are free");
+  require(allocator.snapshot().reserved_bytes == 40 * kib, "reserved bytes wrong");
+  require(allocator.release_reservation(*partial).has_value(), "release");
+  const auto too_small = allocator.reserve_up_to(64 * kib, 48 * kib, 1 * mib);
+  require(!too_small && too_small.error() == AllocationError::no_contiguous_space,
+          "a free run shorter than the minimum should fail");
+  const auto capped = allocator.reserve_up_to(64 * kib, 4 * kib, 8 * kib);
+  require(capped && capped->size_bytes == 8 * kib, "the maximum should cap the reservation");
+  require(!allocator.reserve_up_to(0, 4 * kib, 8 * kib), "used start accepted");
+  require(!allocator.reserve_up_to(16 * mib, 4 * kib, 8 * kib), "start at capacity accepted");
+  require(!allocator.reserve_up_to(64 * kib, 8 * kib, 4 * kib), "min above max accepted");
+  (void)a;
+  (void)c;
+  require_summaries_consistent(allocator, 16 * mib, "after reserve_up_to");
+}
+
 void misuse_changes_nothing() {
   Allocator allocator(16 * mib);
   auto window = *allocator.reserve(64 * kib);
@@ -141,6 +165,7 @@ int main() {
       {"reservation is not usage", reservation_is_not_usage},
       {"pieces come from the front", pieces_come_from_the_front},
       {"reserve_at places exactly", reserve_at_places_exactly},
+      {"reserve_up_to takes what is free", reserve_up_to_takes_what_is_free},
       {"misuse changes nothing", misuse_changes_nothing},
       {"full allocator refuses reservations", full_allocator_refuses_reservations},
   };

@@ -35,14 +35,20 @@ std::expected<Extent, AllocationError> AppendStream::refill(std::uint64_t size_b
   const auto want = std::max(window_bytes_, size_bytes);
   std::expected<Extent, AllocationError> window =
       std::unexpected(AllocationError::no_contiguous_space);
+  // 1. In place: whatever room follows the data, up to a full window.
   if (next_offset_) {
-    window = allocator_.reserve_at(*next_offset_, want);  // continue in place
+    window = allocator_.reserve_up_to(*next_offset_, size_bytes, want);
   }
-  if (!window) {
-    window = allocator_.reserve(want);  // elsewhere, by good fit
-  }
-  if (!window && want > size_bytes) {
-    window = allocator_.reserve(size_bytes);  // just this piece
+  // 2. Elsewhere by good fit: a full window, else halves of it down to the
+  //    request itself. Free runs of a full window grow rare as the disk fills.
+  //    The last attempt is always exactly the request, so an append fails only
+  //    when its own size fits nowhere.
+  for (auto size = want; !window; size /= 2) {
+    const auto attempt = std::max(size / block_size_bytes * block_size_bytes, size_bytes);
+    window = allocator_.reserve(attempt);
+    if (attempt == size_bytes) {
+      break;
+    }
   }
   if (!window) {
     return window;
