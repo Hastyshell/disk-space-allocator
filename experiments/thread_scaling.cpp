@@ -13,6 +13,7 @@
 #include <disk_space/allocator.hpp>
 #include <format>
 #include <iostream>
+#include <memory>
 #include <random>
 #include <string_view>
 #include <thread>
@@ -66,6 +67,36 @@ double measure(unsigned threads, std::uint64_t ops_per_thread) {
   return static_cast<double>(threads * ops_per_thread) / elapsed.count() / 1e6;
 }
 
+// Control: the same total capacity split into one private allocator per thread,
+// so threads share no data and no lock. This is the ceiling for pooling or
+// sharding, and shows how much of the shared case's slowdown comes from sharing.
+double measure_independent(unsigned threads, std::uint64_t ops_per_thread) {
+  std::vector<std::unique_ptr<Allocator>> allocators;
+  std::vector<std::vector<Extent>> live(threads);
+  std::mt19937_64 rng(1);
+  std::uniform_int_distribution<std::uint64_t> size(1, 1024);
+  for (unsigned t = 0; t < threads; ++t) {
+    allocators.push_back(std::make_unique<Allocator>(capacity / threads));
+    while (allocators[t]->snapshot().used_bytes < capacity / threads / 2) {
+      if (const auto extent = allocators[t]->allocate(size(rng) * block_size_bytes)) {
+        live[t].push_back(*extent);
+      }
+    }
+  }
+
+  const auto start = std::chrono::steady_clock::now();
+  std::vector<std::thread> workers;
+  for (unsigned t = 0; t < threads; ++t) {
+    workers.emplace_back(run_ops, std::ref(*allocators[t]), std::ref(live[t]), ops_per_thread,
+                         100 + t);
+  }
+  for (auto& worker : workers) {
+    worker.join();
+  }
+  const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
+  return static_cast<double>(threads * ops_per_thread) / elapsed.count() / 1e6;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -79,9 +110,13 @@ int main(int argc, char** argv) {
   }
   std::cout << std::format("64 GiB at ~50 % use, {} ops per thread, hardware threads: {}\n",
                            ops_per_thread, std::thread::hardware_concurrency());
-  std::cout << std::format("{:>7} {:>10}\n", "threads", "Mops/s");
+  std::cout << "total Mops/s; shared = one allocator and one lock for all threads,\n"
+               "private = one allocator per thread over 1/N of the space (no sharing)\n";
+  std::cout << std::format("{:>7} {:>10} {:>10}\n", "threads", "shared", "private");
   for (const unsigned threads : {1U, 2U, 4U, 8U}) {
-    std::cout << std::format("{:>7} {:>10.2f}\n", threads, measure(threads, ops_per_thread));
+    const auto shared = measure(threads, ops_per_thread);
+    const auto independent = measure_independent(threads, ops_per_thread);
+    std::cout << std::format("{:>7} {:>10.2f} {:>10.2f}\n", threads, shared, independent);
     std::cout.flush();
   }
 }
