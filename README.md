@@ -217,7 +217,7 @@ self-check; it converges as capacity grows (±25 % at 1 GiB, ±4 % at 64 GiB).
 ### Results
 
 1 TiB (2^28 blocks), seed 1, one scenario per process, release build, commit
-`84d965b` (allocation code unchanged since). "Full" is the first valid request
+`84d965b`; a rerun on the final commit reproduced every allocation result exactly. "Full" is the first valid request
 that found no contiguous space; utilization is used / capacity at that moment.
 
 | Scenario | Utilization | Allocated total | total/used (predicted) | Allocations | Releases | Failing request | Largest free at full | Time |
@@ -237,6 +237,11 @@ Memory, kept separate because they measure different things:
 | `large` | 39.2 MiB | 4 MiB | 48.2 MiB |
 | `uniform` | 39.2 MiB | 4 MiB | 48.9 MiB |
 | `bimodal` | 39.2 MiB | 32 MiB | 67.8 MiB |
+
+Peak RSS is an OS measurement and varies between runs: `small` measured 281.9 MiB
+here and 395.5 MiB in a rerun on the final commit with identical allocator results,
+most likely while the record vector grows from 128 to 256 MiB (old and new buffers
+both alive during the copy).
 
 The allocator's 39.2 MiB is L0 (32 MiB) plus the class index (7.1 MiB) plus L1/L2,
 the same in every scenario and at every fill level. Runner records are 8 bytes
